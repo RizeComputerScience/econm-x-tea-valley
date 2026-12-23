@@ -1,0 +1,1613 @@
+<!doctype html>
+<!-- PROTOTYPE - NOT FOR PRODUCTION -->
+<!-- Question: Is Tea Valley a strategy game people play twice, that still teaches marginal product, the shutdown choice, entry and exit, and land rent through play? -->
+<!-- Date: 2026-12-18 -->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>Tea Valley</title>
+<link rel="icon" href="data:,">
+<style>
+  html, body { margin: 0; height: 100%; background: #1a0f07; overflow: hidden; overscroll-behavior: none; }
+  body { font-variant-numeric: tabular-nums; -webkit-user-select: none; user-select: none; -webkit-tap-highlight-color: transparent; }
+  canvas { display: block; margin: 0 auto; touch-action: none; }
+</style>
+</head>
+<body>
+<canvas id="game"></canvas>
+<script src="config.js"></script>
+<script src="engine.js"></script>
+<script src="art.js"></script>
+<script src="art2.js"></script>
+<script>
+'use strict';
+// ---- Built to be checked ----------------------------------------------------------------
+const params = new URLSearchParams(location.search);
+const tune = new Proxy({}, { get: (_, k) => CONFIG[k].value }); // live: tune.wage is CONFIG.wage.value
+const STEP = 1 / 60;
+let W = 1280, H = 720;          // logical size: 1280x720 on a wide screen, 480x1040 on a tall one
+let PORTRAIT = false;
+const TITLE = 'Tea Valley';
+const clock = window.GAME_CLOCK || { now: () => performance.now() / 1000 };
+let seed = 1;
+function rng() { // mulberry32: only small flourishes; the valley's own chance lives in engine.js, seeded by its code
+  seed = (seed + 0x6D2B79F5) | 0;
+  let t = Math.imul(seed ^ (seed >>> 15), seed | 1);
+  t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+  return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+}
+const events = [];
+const A = window.ART;
+const DATA = { CONFIG, YIELDS, TEMPERS, GROWERS, DECK, TILE_NAMES };
+const E = window.TeaEngine;
+
+// ---- Screen ---------------------------------------------------------------------------
+const canvas = document.getElementById('game');
+const ctx = canvas.getContext('2d');
+let VIEW = { s: 1, r: 1 };
+function fit() {
+  const portrait = innerHeight > innerWidth * 1.15;
+  if (portrait !== PORTRAIT || !L) { PORTRAIT = portrait; W = portrait ? 480 : 1280; H = portrait ? 1040 : 720; layout(); }
+  const k = Math.min(innerWidth / W, innerHeight / H);
+  const r = k * (devicePixelRatio || 1);
+  canvas.width = Math.round(W * r); canvas.height = Math.round(H * r);
+  canvas.style.width = Math.round(W * k) + 'px'; canvas.style.height = Math.round(H * k) + 'px';
+  canvas.style.marginTop = Math.max(0, Math.floor((innerHeight - H * k) / 2)) + 'px';
+  ctx.setTransform(r, 0, 0, r, 0, 0);
+  VIEW = { s: k, r };
+  mapDirty = true;
+}
+
+// ---- Layout -----------------------------------------------------------------------------
+let L = null;
+function layout() {
+  if (!PORTRAIT) {
+    L = {
+      board: { x: 0, y: 0, w: 856, h: 720 },
+      plaque: { x: 14, y: 12, w: 262, h: 62 },
+      market: { x: 868, y: 10, w: 402, h: 182 },
+      price: { x: 880, y: 206, w: 150, h: 196 },
+      deck: { x: 1050, y: 210, w: 74, h: 104 },
+      wage: { x: 1208, y: 262, r: 50 },
+      purse: { x: 1200, y: 372 },
+      preview: { x: 880, y: 508, w: 388 },
+      bell: { x: 1004, y: 600, s: 50 },
+      ring: { x: 918, y: 652, w: 172, h: 50 },
+      book: { x: 1166, y: 664, s: 24 },
+      mute: { x: 1240, y: 690, r: 18 },
+      card: { w: 446, h: 318 },
+      ledger: { x: 456, y: 14, w: 814, h: 692 },
+      caption: { x: 120, y: 632, w: 616, h: 74 },
+    };
+  } else {
+    L = {
+      board: { x: 0, y: 236, w: 480, h: 536 },
+      plaque: { x: 8, y: 8, w: 196, h: 50 },
+      market: { x: 184, y: 84, w: 290, h: 148 },
+      price: { x: 10, y: 88, w: 98, h: 140 },
+      deck: { x: 118, y: 92, w: 56, h: 76 },
+      wage: { x: 240, y: 36, r: 30 },
+      purse: { x: 400, y: 30 },
+      preview: { x: 10, y: 1012, w: 400 },
+      bell: { x: 430, y: 700, s: 28 },
+      ring: { x: 380, y: 724, w: 94, h: 40 },
+      book: { x: 34, y: 740, s: 20 },
+      mute: { x: 300, y: 36, r: 16 },
+      card: { w: 472, h: 262 },
+      dock: { x: 0, y: 772, w: 480, h: 268 },
+      ledger: { x: 6, y: 62, w: 468, h: 972 },
+      caption: { x: 10, y: 790, w: 460, h: 108 },
+    };
+  }
+}
+
+// ---- Input: pointer and keys --------------------------------------------------------------
+const down = new Set(), hit = new Set();
+const pressed = code => hit.has(code);
+let enterHeldT = 0;
+addEventListener('keydown', e => {
+  startAudio();
+  if (!e.repeat) { down.add(e.code); hit.add(e.code); if (e.code === 'Enter' && state) state.fastBlock = false; }
+  if (e.code === 'Space' || e.code.startsWith('Arrow') || e.code === 'Tab') e.preventDefault();
+});
+addEventListener('keyup', e => down.delete(e.code));
+addEventListener('blur', () => down.clear());
+let zones = [];                  // drawn this frame: {x,y,w,h,act,data}
+window.drawnZones = zones;
+const taps = [];                 // logical points tapped, handled on the step
+let ptr = null;                  // the pointer being held
+function toLogical(e) { const r = canvas.getBoundingClientRect(); return [(e.clientX - r.left) * W / r.width, (e.clientY - r.top) * H / r.height]; }
+canvas.addEventListener('pointerdown', e => {
+  startAudio();
+  const [x, y] = toLogical(e);
+  const z = zoneAt(x, y);
+  if (state) state.fastBlock = false;
+  ptr = { id: e.pointerId, x0: x, y0: y, x, y, drag: false, cam0: [cam.x, cam.y], inBoard: inRect(x, y, L.board) && !z, hold: !!(z && z.act === 'ring'), t0: state ? state.t : 0, usedHold: false };
+  try { canvas.setPointerCapture(e.pointerId); } catch (_) {}
+});
+canvas.addEventListener('pointermove', e => {
+  const [x, y] = toLogical(e);
+  if (!ptr || ptr.id !== e.pointerId) return;
+  ptr.x = x; ptr.y = y;
+  if (!ptr.drag && Math.hypot(x - ptr.x0, y - ptr.y0) > 8 && ptr.inBoard) ptr.drag = true;
+  if (ptr.drag) { cam.tx = cam.x = ptr.cam0[0] - (x - ptr.x0); cam.ty = cam.y = ptr.cam0[1] - (y - ptr.y0); clampCam(true); }
+});
+function endPtr(e) {
+  if (!ptr || ptr.id !== e.pointerId) return;
+  const [x, y] = toLogical(e);
+  if (ptr.usedHold) { if (state) state.fast = false; }
+  else if (!ptr.drag) taps.push([x, y]);
+  else if (state) state.dragged = true;
+  ptr = null;
+}
+canvas.addEventListener('pointerup', endPtr);
+canvas.addEventListener('pointercancel', () => { if (ptr && ptr.usedHold && state) state.fast = false; ptr = null; });
+canvas.addEventListener('wheel', e => { e.preventDefault(); if (scene === 'play') { cam.tx += e.deltaX; cam.ty += e.deltaY; clampCam(); } }, { passive: false });
+const inRect = (x, y, r) => x >= r.x && x <= r.x + r.w && y >= r.y && y <= r.y + r.h;
+function zone(x, y, w, h, act, data) { zones.push({ x, y, w, h, act, data }); }
+function zoneAt(x, y) { for (let i = zones.length - 1; i >= 0; i--) if (inRect(x, y, zones[i])) return zones[i]; return null; }
+
+// ---- Audio: Web Audio, started on first input; M or the speaker mutes ----------------------
+let audio = null, muted = false;
+function startAudio() {
+  if (!audio) {
+    const AC = window.AudioContext || window.webkitAudioContext; if (!AC && !window.GAME_AUDIO) return;
+    const ac = window.GAME_AUDIO || new AC();
+    const out = ac.createGain(); out.gain.value = muted ? 0 : tune.volume; out.connect(ac.destination);
+    audio = { ac, out, bed: null };
+  }
+  if (audio.ac.state === 'suspended') audio.ac.resume();
+  if (!audio.bed) startBed();
+}
+function setMuted(m) { muted = m; if (audio) audio.out.gain.value = m ? 0 : tune.volume; }
+addEventListener('tune', () => setMuted(muted));
+function env(node, t, a, peak, d) { node.gain.setValueAtTime(0.0001, t); node.gain.exponentialRampToValueAtTime(peak, t + a); node.gain.exponentialRampToValueAtTime(0.0001, t + a + d); }
+let noiseBuf = null;
+function noise() {
+  if (!noiseBuf) { noiseBuf = audio.ac.createBuffer(1, audio.ac.sampleRate, audio.ac.sampleRate); const d = noiseBuf.getChannelData(0); let s = 7; for (let i = 0; i < d.length; i++) { s = (s * 16807) % 2147483647; d[i] = s / 1073741823 - 1; } }
+  const n = audio.ac.createBufferSource(); n.buffer = noiseBuf; return n;
+}
+const SND = {
+  click(v = 1) { // a wooden piece set down
+    if (!audio || muted) return; const ac = audio.ac, t = ac.currentTime;
+    const n = noise(), f = ac.createBiquadFilter(), g = ac.createGain(); f.type = 'bandpass'; f.frequency.value = 1900; f.Q.value = 3;
+    n.connect(f).connect(g).connect(audio.out); env(g, t, 0.002, 0.5 * v, 0.06); n.start(t); n.stop(t + 0.1);
+    const o = ac.createOscillator(), g2 = ac.createGain(); o.type = 'sine'; o.frequency.setValueAtTime(320, t); o.frequency.exponentialRampToValueAtTime(140, t + 0.08);
+    o.connect(g2).connect(audio.out); env(g2, t, 0.002, 0.35 * v, 0.09); o.start(t); o.stop(t + 0.12);
+  },
+  coins(n = 5) {
+    if (!audio || muted) return; const ac = audio.ac, t0 = ac.currentTime;
+    for (let i = 0; i < n; i++) {
+      const t = t0 + i * 0.045 + (i % 3) * 0.012; const f = 2300 + ((i * 437) % 1400);
+      for (const m of [1, 2.7]) { const o = ac.createOscillator(), g = ac.createGain(); o.type = 'triangle'; o.frequency.value = f * m; o.connect(g).connect(audio.out); env(g, t, 0.002, 0.07 / m, 0.18); o.start(t); o.stop(t + 0.25); }
+    }
+  },
+  bell(v = 1) {
+    if (!audio || muted) return; const ac = audio.ac, t = ac.currentTime;
+    for (const [m, a, d] of [[1, 0.32, 2.6], [2.76, 0.16, 1.6], [5.4, 0.08, 0.9], [8.93, 0.04, 0.5], [0.5, 0.1, 2.0]]) {
+      const o = ac.createOscillator(), g = ac.createGain(); o.type = 'sine'; o.frequency.value = 660 * m; o.connect(g).connect(audio.out); env(g, t, 0.004, a * v, d * (v < 1 ? 0.4 : 1)); o.start(t); o.stop(t + d + 0.1);
+    }
+  },
+  flip() {
+    if (!audio || muted) return; const ac = audio.ac, t = ac.currentTime;
+    const n = noise(), f = ac.createBiquadFilter(), g = ac.createGain(); f.type = 'bandpass'; f.frequency.setValueAtTime(800, t); f.frequency.exponentialRampToValueAtTime(3500, t + 0.15); f.Q.value = 1.2;
+    n.connect(f).connect(g).connect(audio.out); env(g, t, 0.01, 0.25, 0.16); n.start(t); n.stop(t + 0.25);
+  },
+  roll(d = 1.2) {
+    if (!audio || muted) return; const ac = audio.ac, t = ac.currentTime;
+    const n = noise(), f = ac.createBiquadFilter(), g = ac.createGain(); f.type = 'lowpass'; f.frequency.value = 260; n.loop = true;
+    n.connect(f).connect(g).connect(audio.out); g.gain.setValueAtTime(0.0001, t); g.gain.exponentialRampToValueAtTime(0.35, t + 0.2); g.gain.setValueAtTime(0.35, t + d - 0.3); g.gain.exponentialRampToValueAtTime(0.0001, t + d); n.start(t); n.stop(t + d + 0.05);
+  },
+  bust() {
+    if (!audio || muted) return; const ac = audio.ac, t = ac.currentTime;
+    [392, 330, 262, 196].forEach((f, i) => { const o = ac.createOscillator(), g = ac.createGain(); o.type = 'triangle'; o.frequency.value = f; o.connect(g).connect(audio.out); env(g, t + i * 0.13, 0.01, 0.2, 0.3); o.start(t + i * 0.13); o.stop(t + i * 0.13 + 0.4); });
+  },
+  win() {
+    if (!audio || muted) return; const ac = audio.ac, t = ac.currentTime;
+    [523, 659, 784].forEach((f, i) => { const o = ac.createOscillator(), g = ac.createGain(); o.type = 'triangle'; o.frequency.value = f; o.connect(g).connect(audio.out); env(g, t + i * 0.09, 0.01, 0.16, 0.35); o.start(t + i * 0.09); o.stop(t + i * 0.09 + 0.5); });
+  },
+  pluck(f, v = 0.12) { // the bed's koto-like notes
+    if (!audio || muted) return; const ac = audio.ac, t = ac.currentTime;
+    const o = ac.createOscillator(), g = ac.createGain(), fl = ac.createBiquadFilter(); o.type = 'triangle'; o.frequency.value = f; fl.type = 'lowpass'; fl.frequency.setValueAtTime(f * 6, t); fl.frequency.exponentialRampToValueAtTime(f * 1.2, t + 0.6);
+    o.connect(fl).connect(g).connect(audio.out); env(g, t, 0.005, v * tune.ambience, 1.4); o.start(t); o.stop(t + 1.6);
+  },
+};
+function startBed() { // a quiet stream: filtered noise, always on, under the mute
+  const ac = audio.ac, n = noise(), f = ac.createBiquadFilter(), g = ac.createGain();
+  n.loop = true; f.type = 'bandpass'; f.frequency.value = 520; f.Q.value = 0.6; g.gain.value = 0.05 * tune.ambience;
+  n.connect(f).connect(g).connect(audio.out); n.start();
+  audio.bed = { g };
+}
+const PENTA = [294, 330, 392, 440, 494, 587, 659];
+let bedClock = 0, bedIdx = 0;
+/** The soundtrack thins out in a slump and quickens in a craze. */
+function bedStep(dt) {
+  if (!audio || muted) return;
+  if (audio.bed) audio.bed.g.gain.value = 0.05 * tune.ambience;
+  bedClock -= dt;
+  if (bedClock > 0) return;
+  const fx = V && V.S.effectsNow ? V.S.effectsNow.map(e => e.kind) : [];
+  const slump = fx.includes('slump'), craze = fx.includes('craze');
+  bedIdx = (bedIdx * 5 + 3) % PENTA.length;
+  SND.pluck(PENTA[bedIdx] / (slump ? 4 : 2), slump ? 0.07 : 0.09);
+  if (!slump && bedIdx % 2) SND.pluck(PENTA[(bedIdx + 2) % PENTA.length] / 2, 0.06);
+  if (craze) SND.pluck(PENTA[(bedIdx + 4) % PENTA.length], 0.05);
+  bedClock = (3.5 + (bedIdx % 3) * 1.7) * (slump ? 2.2 : craze ? 0.6 : 1);
+}
+
+// ---- The map --------------------------------------------------------------------------------
+const R = 58, SQ = 0.74, T = 13, HW = Math.sqrt(3) * R, VS = 1.5 * R * SQ, PAD = 26, ROWS = 11, COLS = 13;
+let V = null; // the game (engine.js)
+let code = null; // this valley's code
+function tileXY(t) { return [PAD + t.c * HW + (t.r & 1 ? HW / 2 : 0) + HW / 2, PAD + R * SQ + t.r * VS]; }
+const MAPW = () => PAD * 2 + COLS * HW + HW / 2;
+const MAPH = () => PAD * 2 + R * SQ * 2 + (ROWS - 1) * VS + T;
+const cam = { x: 0, y: 0, tx: 0, ty: 0 };
+function clampCam(hard, extra = 0) {
+  const b = L.board, mw = MAPW(), mh = MAPH();
+  const lim = (v, view, size, m) => size <= view ? (size - view) / 2 : Math.max(-40 - m, Math.min(size - view + 40 + m, v));
+  cam.tx = lim(cam.tx, b.w, mw, 0); cam.ty = lim(cam.ty, b.h, mh, extra);
+  if (hard) { cam.x = cam.tx; cam.y = cam.ty; }
+}
+function camTo(t, hard) { const [x, y] = tileXY(t); cam.tx = x - L.board.w / 2 + (PORTRAIT ? 0 : -40); cam.ty = y - L.board.h / 2 + (PORTRAIT ? -30 : -40); clampCam(hard); }
+/** Pan so a selected terrace sits where its card will not cover it. */
+function focusTile(t) {
+  const b = L.board, c = L.card, [x, y] = tileXY(t);
+  cam.tx = x - b.w / 2;
+  if (PORTRAIT) cam.ty = y - b.h * 0.45;
+  else {
+    const sy = y - cam.ty, top = b.h - c.h - 66, bot = 96 + c.h + 52;
+    cam.ty = y - (sy < b.h / 2 ? Math.min(sy, top) : Math.max(sy, bot));
+  }
+  clampCam(false, 260);
+}
+function worldToScreen(x, y) { return [L.board.x + x - cam.x, L.board.y + y - cam.y]; }
+function screenToWorld(x, y) { return [x - L.board.x + cam.x, y - L.board.y + cam.y]; }
+function tileAtWorld(x, y) {
+  let best = null, bd = 1e9;
+  for (const t of V.tiles) { const [tx, ty] = tileXY(t); const d = Math.hypot((x - tx) / HW, (y - ty) / (VS * 1.333)); if (d < bd) { bd = d; best = t; } }
+  return bd < 0.62 ? best : null;
+}
+let mapLayer = null, mapDirty = true, mapScale = 1;
+function riverLines(v) {
+  return v.S.rivers.map(rv => {
+    const pts = rv.pts.map(([r, c]) => tileXY(v.tileAt(r, c)));
+    const f = pts[0], l = pts[pts.length - 1];
+    if (rv.top) pts.unshift([f[0] + 6, f[1] - VS * 1.4]);
+    if (rv.bottom) pts.push([l[0] - 6, l[1] + VS * 1.4]);
+    return pts;
+  });
+}
+/** Draw a valley's tiles, rivers, market and bridge into g (world units). */
+function paintValley(g, v, opts = {}) {
+  const rows = [...v.tiles].sort((a, b) => a.r - b.r || a.c - b.c);
+  for (const t of rows) { const [x, y] = tileXY(t); A.drawTile(g, t.kind, x, y, R, SQ, T, t.r * 31 + t.c * 7); }
+  g.save(); g.beginPath();
+  for (const t of v.tiles) if (t.kind === 'R' || t.kind === 'r') { const [x, y] = tileXY(t); A.hexPts(x, y, R, SQ, 1.6).forEach(([a, b], i) => i ? g.lineTo(a, b) : g.moveTo(a, b)); g.closePath(); }
+  g.clip(); for (const pts of riverLines(v)) A.river(g, pts, 17); g.restore();
+  for (const t of rows) {
+    const [x, y] = tileXY(t);
+    if (!opts.bare && t.owner && t.land) A.teaRows(g, x, y, R, SQ, t.land, t.r * 17 + t.c, 1);
+    if (t.kind === 'M') A.market(g, x + 4, y + 6, 22);
+  }
+  if (v.S.bridge) { const [bx, by] = tileXY(v.tileAt(...v.S.bridge)); A.bridge(g, bx - 4, by - 18, 15, 0.25); }
+  for (const t of rows) if (t.kind === '~') { // mist drifting over the valley's rim
+    const [x, y] = tileXY(t), mg = g.createRadialGradient(x, y, 4, x, y, R * 1.25);
+    mg.addColorStop(0, 'rgba(240,244,240,0.55)'); mg.addColorStop(1, 'rgba(240,244,240,0)'); g.fillStyle = mg; g.beginPath(); g.arc(x, y, R * 1.25, 0, Math.PI * 2); g.fill();
+  }
+}
+function buildMap() {
+  mapScale = Math.min(2, VIEW.r);
+  const mw = MAPW(), mh = MAPH();
+  if (!mapLayer || mapLayer.width !== Math.ceil(mw * mapScale)) mapLayer = A.mk(mw * mapScale, mh * mapScale);
+  const g = mapLayer.getContext('2d'); g.setTransform(1, 0, 0, 1, 0, 0); g.clearRect(0, 0, mapLayer.width, mapLayer.height); g.setTransform(mapScale, 0, 0, mapScale, 0, 0);
+  paintValley(g, V);
+  mapDirty = false;
+}
+const thumbs = {};
+/** A small picture of a valley, for the title. */
+function thumb(c) {
+  if (thumbs[c]) return thumbs[c];
+  const v = E.create(DATA, { code: c }), k = 0.16, cv = A.mk(MAPW() * k * 2, MAPH() * k * 2), g = cv.getContext('2d');
+  g.setTransform(k * 2, 0, 0, k * 2, 0, 0); paintValley(g, v, { bare: true });
+  return (thumbs[c] = cv);
+}
+
+// ---- Valleys and codes -----------------------------------------------------------------------
+const SHAPE_WORD = { gorge: 'Gorge', plain: 'Plain', rivers: 'Rivers' };
+function valleyName(c) {
+  const named = VALLEYS.find(x => x.code === c);
+  if (named) return named.name;
+  return c[0] + c.slice(1, 4).toLowerCase() + ' ' + SHAPE_WORD[E.shapeOf(E.decode(c))];
+}
+function newCode() { return E.encode(Math.floor(Date.now() / 997 + performance.now() * 13) % E.CODES); }
+
+// ---- The game --------------------------------------------------------------------------------
+let scene, state;
+const G = id => V.G(id);
+const COL = id => COLOURS[G(id).colour];
+const initial = id => G(id).name[0];
+const landWord = l => ({ R: 'riverside', V: 'valley floor', H: 'hillside' }[l]);
+const IMP = [['irr', 'Irrigate', 'irrCost'], ['shed', 'Shed', 'shedCost'], ['track', 'Track', 'trackCost']];
+function reset(c) {
+  code = c || code || params.get('code') || (params.get('seed') ? E.encode(Number(params.get('seed'))) : VALLEYS[0].code);
+  seed = E.decode(code) || 1;
+  V = E.create(DATA, { code });
+  state = {
+    t: 0, phase: 'post', phaseT: 0, selected: null, anims: [], floats: [], caption: null, queue: [], evT: 0, cur: null,
+    ledgerT: 0, hintStep: 0, dragged: false, ideas: {}, ideaNote: null, lastLedger: null, endT: 0, cardT: 0, busy: 0,
+    fast: false, overlay: null, page: 0, ghost: {}, hidden: { flag: {}, road: {}, arrive: {}, imp: {} }, shown: { price: V.S.price, season: V.S.season }, flyCard: null,
+    holdSeen: false, bookGlow: 0, moods: {}, lastPurse: {}, stamps: [],
+  };
+  mapDirty = true;
+  camTo(V.tileById(V.S.startTile), true);
+  postSeason();
+}
+function you() { return V.G('you'); }
+function myTiles() { return V.held('you'); }
+function claimTile() { return V.S.myClaim ? V.tileById(V.S.myClaim.tile) : null; }
+function workTiles() { const c = claimTile(); return c ? myTiles().concat([c]) : myTiles(); }
+function postSeason() {
+  state.phase = 'post'; state.phaseT = 0; state.cardT = 0; SND.flip();
+  state.shown = { price: V.S.price, season: V.S.season };
+  events.push({ t: 'season', s: V.S.season, price: V.S.price });
+}
+/** What your land keeps this season as placed. A claim a rival also wants is not counted: it is
+ *  decided by the sealed offers at the bell, and contested() gives what it would add if you win. */
+function contestedClaim() { const c = claimTile(); return c && c.flag ? c : null; }
+function asPlacedKept() { const p = V.S.price, c = contestedClaim(); return workTiles().filter(t => t !== c).reduce((a, t) => a + V.terrace(t, t.pickers, p, V.S.mods).kept, 0); }
+function contested() { const c = contestedClaim(); return c ? V.terrace(c, c.pickers, V.S.price, V.S.mods).kept : null; }
+
+// picker moves
+function slotXY(t, i, n) { const [x, y] = tileXY(t); const k = Math.max(n, 1); const sp = Math.min(17, 70 / k); return [x - (k - 1) * sp / 2 + i * sp - 4, y + 12 - (i % 2) * 5]; }
+function addPicker(t, d) {
+  if (state.phase !== 'plan' || !t) return;
+  const mine = t.owner === 'you' || (V.S.myClaim && V.S.myClaim.tile === t.id);
+  if (!mine) return;
+  const n = t.pickers + d;
+  if (n < 0 || n > tune.maxPickers) return;
+  const before = t.pickers;
+  V.setPickers(t.id, n);
+  const slot = d > 0 ? before : n;
+  state.anims.push({ type: 'fly', tile: t.id, slot, dir: d, from: [L.wage.x, L.wage.y], t: 0, dur: tune.pieceTravel, col: COL('you') });
+  if (state.hintStep < 2 && V.S.season === 1) state.hintStep = 1;
+  events.push({ t: 'pickers', tile: t.id, n });
+}
+function claim(t) {
+  if (!V.claim(t.id)) return;
+  SND.click(1.2); SND.coins(3);
+  state.anims.push({ type: 'plant', tile: t.id, t: 0, dur: 0.5, who: 'you' });
+  events.push({ t: 'claim', tile: t.id });
+}
+function ringBell() {
+  if (state.phase !== 'plan' || V.S.pending.length) return;
+  state.anims = state.anims.filter(a => a.type !== 'fly'); // pieces still in the air land at once
+  state.phase = 'bell'; state.phaseT = 0; state.selected = null; SND.bell(state.fast ? 0.5 : 1);
+  const p = V.S.price;
+  const lost = contestedClaim() && contestedClaim().flag.bid >= V.S.myClaim.bid ? contestedClaim() : null;
+  if (!state.fast) for (const t of workTiles()) {
+    if (t === lost) continue;
+    const r = V.terrace(t, t.pickers, p, V.S.mods), [x, y] = tileXY(t);
+    state.floats.push({ x, y: y - 46, text: sgn(r.kept), t: -0.25, dur: 1.6, col: r.kept >= 0 ? '#2f7a4a' : '#b53a2a', big: true });
+  }
+  for (const id of V.order) state.lastPurse[id] = G(id).purse;
+  state.lastLedger = V.ring();
+  for (const c of V.S.contests) { const t = V.tileById(c.tile), [x, y] = tileXY(t); state.floats.push({ x: x + 6, y: y - 30, stamp: c.won ? 'YOURS' : 'OUTBID', t: 0, dur: 2.4, col: c.won ? '#2f7a4a' : '#b53a2a' }); }
+  for (const id of V.order) { const g = G(id); if (g.last && g.status === 'settled') state.moods[id] = g.last.kept > 0 ? 0.7 : g.last.kept < 0 ? -0.7 : 0; }
+  mapDirty = true;
+  setTimeoutStep(0.5, () => SND.coins(state.fast ? 3 : 8));
+  events.push({ t: 'bell', s: V.S.season });
+}
+const timers = [];
+function setTimeoutStep(sec, fn) { timers.push({ left: sec, fn }); } // runs on the fixed step, never the real clock
+
+// The four ideas, each named once in the almanac after the player has used it.
+const PAGES = [
+  { key: 'mp', title: 'One more picker', text: 'Each picker brings fewer baskets than the one before. Send one more while her baskets fetch more than her wage. Her baskets are what economists call the marginal product.' },
+  { key: 'shut', title: 'The lease is already signed', text: 'The lease is owed whether you pick or not, so it should not decide this season. Work a terrace while its takings beat its wages. That is the shutdown choice.' },
+  { key: 'entry', title: 'Entry and exit', text: 'Money to be made draws caravans in. More tea lowers the price until the worst land in use earns about nothing. Losses send growers away.' },
+  { key: 'rent', title: 'Rent', text: 'Good land keeps a surplus even when the worst land earns nothing. That surplus is what the land is worth, and landlords ask for it in the lease. Economists call it rent.' },
+];
+/** Rent, seen: a lease of ours renewed (or let go) at a higher ask, or, on this ledger, a riverside terrace
+ *  of ours keeping a surplus while our poorer land earns about nothing. */
+function rentSeen(mine) {
+  if (state.rentSeen) return true;
+  const good = mine.some(r => r.land === 'R' && r.kept >= 40), poor = mine.some(r => r.land !== 'R' && r.pickers > 0 && r.kept <= 5);
+  return good && poor;
+}
+function openLedger() {
+  state.phase = 'ledger'; state.ledgerT = 0;
+  const led = state.lastLedger, mine = led.rows.you ? led.rows.you.terraces : [], s = V.S.season, Hs = V.S.history;
+  state.ideaNote = null;
+  const unlock = key => { if (state.ideas[key]) return false; state.ideas[key] = s; state.ideaNote = PAGES.find(p => p.key === key); state.bookGlow = 1; return true; };
+  if (mine.some(r => r.pickers > 0)) unlock('mp') ||
+    (mine.some(r => r.ruleKept < 0) && unlock('shut')) ||
+    (s >= 6 && Hs.reduce((a, h) => a + h.arrivals.length, 0) >= 3 && Hs.reduce((a, h) => a + h.departures.length, 0) >= 1 && unlock('entry')) ||
+    (rentSeen(mine) && unlock('rent'));
+  events.push({ t: 'ledger', s });
+}
+function continueFromLedger() {
+  if (state.phase !== 'ledger') return;
+  // ghosts: land a rival lets go stays drawn until its moment on stage
+  const before = {};
+  for (const t of V.tiles) if (t.owner && t.owner !== 'you') before[t.id] = t.owner;
+  const ev = V.rivals();
+  state.ghost = {}; state.hidden = { flag: {}, road: {}, arrive: {}, imp: {} };
+  for (const e of ev) {
+    if (e.type === 'letgo') state.ghost[e.tile] = e.who;
+    if (e.type === 'bust') for (const id of e.tiles) state.ghost[id] = e.who;
+    if (e.type === 'claim' || e.type === 'arrive') state.hidden.flag[e.tile] = true;
+    if (e.type === 'arrive') state.hidden.arrive[e.who] = true;
+    if (e.type === 'road') state.hidden.road[e.who] = true;
+    if (e.type === 'build') state.hidden.imp[e.tile + e.what] = true;
+  }
+  const busts = ev.filter(e => e.type === 'bust'), rest = ev.filter(e => e.type !== 'bust' && e.type !== 'renew' && e.type !== 'end');
+  state.queue = busts.concat(V.S.over ? [{ type: 'end' }] : [{ type: 'card' }], rest);
+  state.phase = 'rivals'; state.evT = 0; state.cur = null; state.caption = null; state.selected = null;
+  mapDirty = true;
+  events.push({ t: 'rivals', n: state.queue.length });
+}
+const roadSpots = () => [[MAPW() - 60, 30], [MAPW() - 150, 22], [MAPW() - 240, 30], [MAPW() - 330, 22], [MAPW() - 420, 30], [MAPW() - 510, 22]];
+function roadSpot(id) { const list = V.order.filter(x => G(x).status === 'road' || state.hidden.arrive[x]); const i = Math.max(0, list.indexOf(id)); return roadSpots()[i % 6]; }
+const IMP_WORD = { irr: 'irrigation', shed: 'a drying shed', track: 'a mule track' };
+function startEvent(e) {
+  state.cur = e; state.evT = 0;
+  if (e.type === 'card') {
+    state.shown = { price: V.S.price, season: V.S.season };
+    state.flyCard = { card: V.S.card, t: 0 };
+    state.caption = null; SND.flip();
+    if (V.S.card.kind === 'road') SND.roll(1.2);
+    events.push({ t: 'card', kind: V.S.card.kind, s: V.S.season });
+    return;
+  }
+  if (e.type === 'end') { state.caption = null; return; }
+  const g = G(e.who), name = g.name, tile = e.tile ? V.tileById(e.tile) : null, tn = tile ? tile.name : '';
+  let text = '', quote = null, mood = 0;
+  if (e.type === 'road') { text = e.byRoad ? `The new road brings ${name}'s caravan.` : `${name}'s caravan sets out for the valley.`; delete state.hidden.road[e.who]; SND.roll(1); mood = 0.5; }
+  if (e.type === 'arrive') {
+    text = `${name} arrives and plants a flag on ${tn}.`; mood = 0.6;
+    state.anims.push({ type: 'wagon', who: e.who, from: roadSpot(e.who), to: tileXY(tile), t: 0, dur: tune.caravanRoll });
+    delete state.hidden.arrive[e.who]; setTimeoutStep(tune.caravanRoll * 0.9, () => { delete state.hidden.flag[e.tile]; });
+    SND.roll(tune.caravanRoll);
+  }
+  if (e.type === 'claim') { text = `${name} plants a flag on ${tn}, ${landWord(tile.land)}.`; quote = g.lines.up; mood = 0.6; delete state.hidden.flag[e.tile]; state.anims.push({ type: 'plant', tile: tile.id, t: 0, dur: 0.6, who: e.who }); }
+  if (e.type === 'build') { text = `${name} builds ${IMP_WORD[e.what]} on ${tn}.`; mood = 0.4; delete state.hidden.imp[e.tile + e.what]; SND.click(1.2); }
+  if (e.type === 'letgo') { text = `${name} lets ${tn} go.`; quote = g.lines.down; mood = -0.5; delete state.ghost[e.tile]; state.anims.push({ type: 'lift', tile: tile.id, who: e.who, t: 0, dur: 0.8 }); }
+  if (e.type === 'leave') { text = `${name} packs up and leaves.`; quote = g.lines.out; mood = -0.6; SND.roll(tune.caravanRoll); }
+  if (e.type === 'turnback') { text = `${name} finds nothing worth leasing and turns back.`; mood = -0.4; }
+  if (e.type === 'bust') {
+    text = `${name} is bust.`; quote = g.lines.out; mood = -1;
+    for (const id of e.tiles) { delete state.ghost[id]; state.anims.push({ type: 'lift', tile: id, who: e.who, t: 0, dur: 1.0, bust: true }); }
+    const ft = e.tiles.length ? V.tileById(e.tiles[0]) : null;
+    if (ft) { const [x, y] = tileXY(ft); state.floats.push({ x, y: y - 40, stamp: 'BUST', t: 0, dur: 2.2, col: '#b53a2a' }); }
+    SND.bust();
+  }
+  state.moods[e.who] = mood;
+  state.caption = { who: e.who, text, quote, mood, t: 0 };
+  const focus = tile || (e.type === 'bust' && e.tiles.length ? V.tileById(e.tiles[0]) : null);
+  if (focus) camTo(focus); else if (e.type === 'road' || e.type === 'turnback') { cam.tx = MAPW() - L.board.w + 40; cam.ty = -20; clampCam(); }
+  mapDirty = true;
+  events.push({ t: 'rival', type: e.type, who: e.who });
+}
+function nextSeason() {
+  state.flyCard = null;
+  if (V.S.over) { scene = 'results'; state.endT = 0; SND.bell(); SND.win(); if (window.rizeUsage) rizeUsage.mark('finish'); events.push({ t: 'end', score: V.score(), rank: V.standings().find(x => x.id === 'you').rank }); return; }
+  state.phase = 'plan'; state.phaseT = 0; mapDirty = true;
+  state.shown = { price: V.S.price, season: V.S.season };
+  // a lease to decide opens its card
+  if (V.S.pending.length) { state.selected = V.S.pending[0]; focusTile(V.tileById(V.S.pending[0])); }
+  if (state.fast && stopFast()) { state.fast = false; state.fastBlock = true; }
+}
+/** A season that asks something of you ends the quick run. */
+function stopFast() { return V.S.pending.length > 0 || (V.S.card && V.S.card.kind !== 'fair'); }
+
+// ---- Update ------------------------------------------------------------------------------------
+function updatePlay(dt) {
+  state.t += dt; state.phaseT += dt;
+  for (const tm of timers.slice()) { tm.left -= dt; if (tm.left <= 0) { timers.splice(timers.indexOf(tm), 1); tm.fn(); } }
+  state.bookGlow = Math.max(0, state.bookGlow - dt * 0.15);
+  // hold the bell (or Enter) to run quiet seasons
+  if (ptr && ptr.hold && !ptr.drag && state.t - ptr.t0 > tune.holdToRun) { ptr.usedHold = true; if (canRun()) { state.fast = true; state.holdSeen = true; } }
+  if (down.has('Enter')) { enterHeldT += dt; if (enterHeldT > tune.holdToRun && canRun()) { state.fast = true; state.holdSeen = true; } }
+  else { if (enterHeldT > tune.holdToRun) state.fast = false; enterHeldT = 0; }
+  // camera easing
+  cam.x += (cam.tx - cam.x) * Math.min(1, dt * 6); cam.y += (cam.ty - cam.y) * Math.min(1, dt * 6);
+  const pan = 520 * dt;
+  if (down.has('ArrowLeft')) { cam.tx -= pan; clampCam(); } if (down.has('ArrowRight')) { cam.tx += pan; clampCam(); }
+  if (down.has('ArrowUp')) { cam.ty -= pan; clampCam(); } if (down.has('ArrowDown')) { cam.ty += pan; clampCam(); }
+  state.busy = 0;
+  for (const a of state.anims) {
+    const was = a.t; a.t += dt;
+    if (a.type === 'fly') { state.busy++; if (was < a.dur && a.t >= a.dur) SND.click(a.dir > 0 ? 1 : 0.6); }
+    if (a.type === 'plant' && was < a.dur * 0.7 && a.t >= a.dur * 0.7) SND.click(1.3);
+    if (a.type === 'wagon' && was < a.dur && a.t >= a.dur) SND.click(0.8);
+  }
+  state.anims = state.anims.filter(a => a.t < a.dur + 0.05);
+  for (const f of state.floats) f.t += dt;
+  state.floats = state.floats.filter(f => f.t < f.dur);
+  if (state.flyCard) state.flyCard.t += dt;
+  bedStep(dt);
+  const fast = state.fast, beat = fast ? tune.fastBeat : 1;
+
+  if (state.phase === 'post') {
+    state.cardT += dt;
+    if (state.phaseT > 1.0 || pressed('Enter') || pressed('Space') || taps.length) { state.phase = 'plan'; state.phaseT = 0; taps.length = 0; }
+    return;
+  }
+  if (state.phase === 'bell') {
+    const wait = fast ? tune.fastBeat : (V.S.contests.length ? 2.2 : 1.5);
+    if (state.phaseT > wait || (!fast && (pressed('Enter') || taps.length) && state.phaseT > 0.4)) { taps.length = 0; openLedger(); }
+    return;
+  }
+  if (state.phase === 'ledger') {
+    state.ledgerT += dt;
+    if (fast && state.ledgerT > tune.fastBeat * 1.5) continueFromLedger();
+    else if (!fast && (pressed('Enter') || pressed('Space'))) continueFromLedger();
+  }
+  if (state.phase === 'rivals') {
+    if (state.caption) state.caption.t += dt;
+    state.evT += dt;
+    const cur = state.cur;
+    const len = !cur ? 0 : cur.type === 'card' ? (V.S.card.kind === 'fair' ? 0.9 : 2.3) * beat : (cur.type === 'arrive' || cur.type === 'leave' || cur.type === 'bust' ? 1.5 : 1) * tune.rivalBeat * beat;
+    const skip = pressed('Enter') || pressed('Space');
+    if (!cur || state.evT > len || (skip && state.evT > 0.15)) {
+      if (cur && cur.type === 'card') state.flyCard = null;
+      if (state.queue.length) startEvent(state.queue.shift());
+      else { state.cur = null; state.caption = null; state.anims = state.anims.filter(a => a.type !== 'wagon'); nextSeason(); return; }
+    }
+  }
+  if (state.phase === 'plan') {
+    if (fast) { ringBell(); return; }
+    const sel = state.selected ? V.tileById(state.selected) : null;
+    if (sel && (pressed('Equal') || pressed('NumpadAdd') || pressed('KeyA'))) addPicker(sel, 1);
+    if (sel && (pressed('Minus') || pressed('NumpadSubtract') || pressed('KeyZ'))) addPicker(sel, -1);
+    if (pressed('Escape')) { state.selected = null; state.overlay = null; }
+    if (pressed('Tab')) { const ts = workTiles(); if (ts.length) { const i = ts.findIndex(t => t.id === state.selected); state.selected = ts[(i + 1) % ts.length].id; focusTile(V.tileById(state.selected)); } }
+    if (pressed('Enter') || pressed('Space')) ringBell();
+  }
+}
+/** Holding starts a quick run only from a planning season with nothing to decide, and only once per press. */
+function canRun() { return !state.fast && !state.fastBlock && state.phase === 'plan' && !V.S.pending.length; }
+function handleTap(x, y) {
+  const z = zoneAt(x, y);
+  if (z) { act(z.act, z.data); return; }
+  if (state.overlay) { state.overlay = null; return; }
+  if (state.phase === 'plan' && inRect(x, y, L.board)) {
+    const [wx, wy] = screenToWorld(x, y), t = tileAtWorld(wx, wy);
+    if (t && (t.land || t.kind === 'M')) { state.selected = state.selected === t.id && !t.land ? null : t.id; if (state.selected) focusTile(t); SND.click(0.4); if (V.S.season === 1 && t.owner === 'you') state.hintStep = Math.max(state.hintStep, 1); }
+    else state.selected = null;
+  }
+}
+function act(a, d) {
+  startAudio();
+  const sel = state && state.selected ? V.tileById(state.selected) : null;
+  if (a === 'mute') { setMuted(!muted); return; }
+  if (a === 'valley') { reset(d); scene = 'play'; SND.click(); if (window.rizeUsage) rizeUsage.mark('start'); return; }
+  if (a === 'newvalley') { reset(newCode()); scene = 'play'; SND.click(); return; }
+  if (a === 'keypad') { state.overlay = 'keypad'; state.typed = ''; return; }
+  if (a === 'key') { if (state.typed.length < 6) state.typed += d; SND.click(0.6); return; }
+  if (a === 'del') { state.typed = state.typed.slice(0, -1); SND.click(0.4); return; }
+  if (a === 'playcode') { if (E.decode(state.typed) != null) { const c = state.typed; reset(c); scene = 'play'; } return; }
+  if (a === 'again') { reset(code); scene = 'play'; return; }
+  if (a === 'title') { scene = 'title'; state.overlay = null; return; }
+  if (a === 'overlay') { state.overlay = d; state.selected = null; SND.flip(); return; }
+  if (a === 'close') { if (state.overlay) state.overlay = null; else state.selected = null; return; }
+  if (a === 'rival') { state.overlay = 'rival'; state.rivalId = d; return; }
+  if (a === 'page') { state.page = d; return; }
+  if (a === 'swallow') return;
+  if (a === 'plus') addPicker(sel, 1);
+  if (a === 'minus') addPicker(sel, -1);
+  if (a === 'claim' && sel) claim(sel);
+  if (a === 'unclaim') { V.unclaim(); SND.click(0.7); }
+  if (a === 'bidup' || a === 'biddown') { V.setBid(V.S.myClaim.bid + (a === 'bidup' ? 1 : -1) * tune.bidStep); SND.click(0.5); }
+  if (a === 'build' && sel) { if (V.build(sel.id, d)) { SND.coins(4); SND.click(1.1); events.push({ t: 'build', tile: sel.id, what: d }); } }
+  if (a === 'unbuild' && sel) { V.unbuild(sel.id, d); SND.click(0.6); }
+  if (a === 'ring') ringBell();
+  // a lease that comes up for renewal dearer than before is rent seen: the landlord asks for what the land now earns
+  if ((a === 'renew' || a === 'letgo') && V.tileById(d) && V.askFor(V.tileById(d)) > V.tileById(d).lease) state.rentSeen = state.rentSeen || 'renewal';
+  if (a === 'renew') { V.decideLease(d, true); SND.click(); SND.coins(2); events.push({ t: 'renew', tile: d }); state.selected = V.S.pending[0] || d; if (V.S.pending[0]) focusTile(V.tileById(V.S.pending[0])); }
+  if (a === 'letgo') { V.decideLease(d, false); mapDirty = true; SND.click(0.7); events.push({ t: 'letgo', tile: d }); state.selected = V.S.pending[0] || null; if (V.S.pending[0]) focusTile(V.tileById(V.S.pending[0])); }
+  if (a === 'continue') continueFromLedger();
+  if (a === 'skip') state.evT = 1e3;
+}
+
+// ---- Drawing: the board ------------------------------------------------------------------------
+function drawBoard() {
+  const b = L.board;
+  if (mapDirty || !mapLayer) buildMap();
+  ctx.save(); ctx.beginPath(); ctx.rect(b.x, b.y, b.w, b.h); ctx.clip();
+  const ox = b.x - cam.x, oy = b.y - cam.y;
+  ctx.fillStyle = 'rgba(15,6,0,0.45)'; A.rr(ctx, ox + 10, oy + 18, MAPW() - 10, MAPH() - 10, 30); ctx.fill();
+  ctx.drawImage(mapLayer, ox, oy, MAPW(), MAPH());
+  ctx.save(); ctx.translate(ox, oy);
+  const sel = state.selected ? V.tileById(state.selected) : null, plan = state.phase === 'plan';
+  for (const t of myTiles()) { const [x, y] = tileXY(t); A.hexPath(ctx, x, y, R, SQ, 4); ctx.strokeStyle = 'rgba(232,90,60,0.75)'; ctx.lineWidth = 2.5; ctx.stroke(); }
+  if (sel && plan) {
+    const [x, y] = tileXY(sel); const pulse = 0.6 + 0.4 * Math.sin(state.t * 4);
+    A.hexPath(ctx, x, y, R, SQ, 3); ctx.strokeStyle = `rgba(255,214,90,${pulse})`; ctx.lineWidth = 4; ctx.stroke();
+    ctx.fillStyle = 'rgba(255,230,150,0.12)'; ctx.fill();
+  }
+  const plants = {}, lifts = {}, flying = {};
+  for (const a of state.anims) {
+    if (a.type === 'plant') plants[a.tile] = a;
+    if (a.type === 'lift') lifts[a.tile] = a;
+    if (a.type === 'fly' && a.dir > 0) flying[a.tile] = (flying[a.tile] || 0) + 1;
+  }
+  const order = [...V.tiles].sort((a, b) => a.r - b.r || a.c - b.c);
+  const myClaim = V.S.myClaim;
+  for (const t of order) {
+    const [x, y] = tileXY(t);
+    const lift = lifts[t.id];
+    if (lift) { const k = Math.min(1, lift.t / lift.dur), g = G(lift.who); A.hut(ctx, x + 18, y - 2, 1.05, COLOURS[g.colour], g.name[0], { lift: k * 1.4, alpha: 1 - k, tilt: lift.bust ? k * 0.6 : 0 }); continue; }
+    const owner = t.owner || state.ghost[t.id];
+    // improvements on the land, whoever holds it
+    const imps = IMP.map(([k]) => k).filter(k => t.imp[k] && !(state.hidden.imp && state.hidden.imp[t.id + k]));
+    imps.forEach((k, i) => { ctx.fillStyle = 'rgba(251,245,228,0.85)'; ctx.beginPath(); ctx.arc(x - 30 + i * 15, y + 30, 7.5, 0, Math.PI * 2); ctx.fill(); A.impIcon(ctx, x - 30 + i * 15, y + 30, 10, k); });
+    if (owner) {
+      const g = G(owner), col = COLOURS[g.colour];
+      A.hut(ctx, x + 24, y - 6, 1.2, col, g.name[0]);
+      const shown = Math.max(0, t.pickers - (flying[t.id] || 0));
+      if (t.owner) for (let i = 0; i < shown; i++) { const [px, py] = slotXY(t, i, t.pickers); A.picker(ctx, px, py, 0.95, col); }
+      if (t.owner === 'you') {
+        const pend = V.S.pending.includes(t.id);
+        if (pend) { const pk = 0.75 + 0.25 * Math.sin(state.t * 6); ctx.fillStyle = `rgba(181,58,42,${pk})`; ctx.beginPath(); ctx.arc(x - 36, y - 14, 13, 0, Math.PI * 2); ctx.fill(); A.text(ctx, '?', x - 36, y - 13, 17, '#fff6e6', 'center', A.SLAB, 'bold'); }
+        else A.leaseTag(ctx, x - 26, y - 30, t.lease, Math.max(0, t.leaseLeft), tune.leaseSeasons);
+      }
+    }
+    // flags: a claim waiting for the bell (yours, a rival's, or both on contested land)
+    const rivalFlag = t.flag && !(state.hidden.flag && state.hidden.flag[t.id]);
+    const mineFlag = myClaim && myClaim.tile === t.id;
+    const pl = plants[t.id];
+    const drop = pl ? Math.max(0, 1 - pl.t / (pl.dur * 0.7)) : 0;
+    if (rivalFlag && !t.owner) { const g = G(t.flag.who); A.flag(ctx, x + (mineFlag ? 22 : 10), y + 8 - (pl && pl.who !== 'you' ? drop * 30 : 0), 1.1, COLOURS[g.colour], g.name[0], state.t); if (!mineFlag) for (let i = 0; i < (t.flag.pickers || 0); i++) { const [px, py] = slotXY(t, i, t.flag.pickers); A.picker(ctx, px, py + 4, 0.85, COLOURS[g.colour], { alpha: 0.55 }); } }
+    if (mineFlag) {
+      A.flag(ctx, x - 6, y + 8 - (pl && pl.who === 'you' ? drop * 30 : 0), 1.1, COLOURS.red, 'Y', state.t);
+      const shown = Math.max(0, t.pickers - (flying[t.id] || 0));
+      for (let i = 0; i < shown; i++) { const [px, py] = slotXY(t, i, t.pickers); A.picker(ctx, px, py + 4, 0.95, COLOURS.red, { alpha: 0.85 }); }
+    }
+  }
+  // a losing season: what working and idling keep, drawn over every piece
+  if (plan && !state.fast) for (const t of order) {
+    if (t.owner !== 'you' || V.S.pending.includes(t.id) || V.wouldKeep(t, V.S.price, V.S.mods) + V.askFor(t) - t.lease >= 0) continue;
+    const [x, y] = tileXY(t);
+    const kept = V.terrace(t, t.pickers, V.S.price, V.S.mods).kept, idle = -t.lease;
+    ctx.fillStyle = 'rgba(251,245,228,0.97)'; A.rr(ctx, x - 50, y + 38, 100, 34, 4); ctx.fill(); ctx.strokeStyle = '#b53a2a'; ctx.lineWidth = 1.2; ctx.stroke();
+    A.text(ctx, `as placed ${sgn(kept)}`, x, y + 47, 12, kept > idle ? '#2f5a40' : kept === idle ? '#3a2a14' : '#b53a2a', 'center', A.SERIF, 'bold');
+    A.text(ctx, `idle ${sgn(idle)}`, x, y + 63, 12, '#3a2a14', 'center', A.SERIF);
+  }
+  // caravans on the road
+  const moving = new Set(state.anims.filter(a => a.type === 'wagon').map(a => a.who));
+  V.order.forEach(id => {
+    const g = G(id);
+    const onRoad = (g.status === 'road' && !state.hidden.road[id]) || state.hidden.arrive[id];
+    if (onRoad && !moving.has(id)) { const [x, y] = roadSpot(id); A.caravan(ctx, x, y + 40, 1.1, COLOURS[g.colour], 0, true); tag(ctx, x - 40, y + 46, g.name); }
+  });
+  for (const a of state.anims) if (a.type === 'wagon') {
+    const k = ease(Math.min(1, a.t / a.dur)), x = a.from[0] + (a.to[0] - a.from[0]) * k, y = a.from[1] + 40 * (1 - k) + (a.to[1] - a.from[1]) * k;
+    A.caravan(ctx, x, y + Math.sin(a.t * 18) * 1.2, 1.1, COL(a.who), a.t, a.to[0] < a.from[0]);
+    for (let i = 0; i < 3; i++) { ctx.fillStyle = `rgba(220,200,160,${0.25 - i * 0.07})`; ctx.beginPath(); ctx.arc(x + (a.to[0] < a.from[0] ? 22 : -22) + i * (a.to[0] < a.from[0] ? 9 : -9), y + 2 - i * 3, 5 + i * 3, 0, Math.PI * 2); ctx.fill(); }
+  }
+  for (const f of state.floats) {
+    if (f.t < 0) continue;
+    const k = f.t / f.dur, y = f.y - (f.stamp ? 0 : k * 30);
+    ctx.save(); ctx.globalAlpha = Math.min(1, (1 - k) * 2);
+    if (f.text) { ctx.fillStyle = '#fbf5e4'; A.rr(ctx, f.x - 30, y - 14, 60, 28, 6); ctx.fill(); ctx.strokeStyle = f.col; ctx.lineWidth = 2; ctx.stroke(); A.text(ctx, f.text, f.x, y + 1, 18, f.col, 'center', A.SLAB, 'bold'); }
+    if (f.stamp) { ctx.translate(f.x, f.y); ctx.rotate(-0.2); ctx.scale(1 + Math.max(0, 0.3 - f.t), 1 + Math.max(0, 0.3 - f.t)); ctx.fillStyle = 'rgba(251,245,228,0.9)'; A.rr(ctx, -54, -18, 108, 36, 4); ctx.fill(); ctx.strokeStyle = f.col; ctx.lineWidth = 3; A.rr(ctx, -54, -18, 108, 36, 4); ctx.stroke(); A.text(ctx, f.stamp, 0, 1, 24, f.col, 'center', A.SLAB, 'bold'); }
+    ctx.restore();
+  }
+  ctx.restore();
+  const fogs = [[b.x, b.y, b.w, 40, 1], [b.x, b.y + b.h - 40, b.w, 40, -1]];
+  for (const [x, y, w, h, dir] of fogs) { const g = ctx.createLinearGradient(0, dir > 0 ? y : y + h, 0, dir > 0 ? y + h : y); g.addColorStop(0, 'rgba(225,230,225,0.35)'); g.addColorStop(1, 'rgba(225,230,225,0)'); ctx.fillStyle = g; ctx.fillRect(x, y, w, h); }
+  for (const a of state.anims) if (a.type === 'fly') {
+    const t = V.tileById(a.tile), [sx, sy] = slotXY(t, a.slot, Math.max(t.pickers, a.slot + 1)), [tx, ty] = worldToScreen(sx, sy);
+    const k = Math.min(1, a.t / a.dur), e = ease(k), from = a.dir > 0 ? a.from : [tx, ty], to = a.dir > 0 ? [tx, ty] : a.from;
+    const x = from[0] + (to[0] - from[0]) * e, y = from[1] + (to[1] - from[1]) * e - Math.sin(k * Math.PI) * 60;
+    const lift = k < 0.85 ? Math.min(1, k * 5) : Math.max(0, (1 - k) / 0.15);
+    A.picker(ctx, x, y, 0.9, a.col, { lift: lift * 0.6 });
+  }
+  ctx.restore();
+}
+const ease = k => k < 0.5 ? 2 * k * k : 1 - Math.pow(-2 * k + 2, 2) / 2;
+function tag(g, x, y, s) { g.font = A.font(12, A.HAND); const w = g.measureText(s).width + 14; g.fillStyle = '#f6efdc'; A.rr(g, x - w / 2, y - 10, w, 20, 3); g.fill(); g.strokeStyle = '#8a6a40'; g.lineWidth = 1; g.stroke(); A.text(g, s, x, y + 1, 12, '#5a3418', 'center', A.HAND); }
+
+// ---- Drawing: the side (or the top and dock on a phone) ------------------------------------------
+function drawPlaque() {
+  const p = L.plaque;
+  A.ribbon(ctx, p.x + (PORTRAIT ? 8 : 18), p.y + p.h + 2, p.w - (PORTRAIT ? 16 : 36), PORTRAIT ? 23 : 26);
+  A.text(ctx, `Season ${state.shown.season} of ${tune.seasons}`, p.x + p.w / 2, p.y + p.h + (PORTRAIT ? 13.5 : 15), PORTRAIT ? 16 : 16, '#fbeedd', 'center', A.SERIF, 'bold', 'italic');
+  if (!PORTRAIT) { // the seasons: one pip each, the game's real length
+    const n = tune.seasons, cur = state.shown.season, sp = Math.min(11, (p.w - 40) / n), x0 = p.x + p.w / 2 - (n - 1) * sp / 2, py = p.y + p.h + 40;
+    ctx.fillStyle = 'rgba(30,18,8,0.55)'; A.rr(ctx, x0 - 12, py - 9, (n - 1) * sp + 24, 18, 9); ctx.fill();
+    for (let i = 1; i <= n; i++) {
+      const x = x0 + (i - 1) * sp;
+      ctx.beginPath(); ctx.arc(x, py, i === cur ? 4.5 : 3, 0, Math.PI * 2);
+      if (i === cur) { ctx.fillStyle = '#e0563a'; ctx.fill(); ctx.strokeStyle = '#fbeedd'; ctx.lineWidth = 1.5; ctx.stroke(); }
+      else if (i < cur) { ctx.fillStyle = '#d9a12a'; ctx.fill(); }
+      else { ctx.strokeStyle = 'rgba(251,238,221,0.7)'; ctx.lineWidth = 1.2; ctx.stroke(); }
+    }
+  }
+  A.plaque(ctx, p.x, p.y, p.w, p.h);
+  A.leaf(ctx, p.x + (PORTRAIT ? 24 : 32), p.y + p.h / 2, PORTRAIT ? 13 : 17, -0.6, '#6cb84a', '#2a5a1e');
+  A.text(ctx, TITLE, p.x + p.w / 2 + (PORTRAIT ? 12 : 16), p.y + p.h / 2 + 2, PORTRAIT ? 26 : 34, '#f6efdc', 'center', A.SLAB, 'bold');
+}
+function moodOf(id) { const g = G(id); if (g.bust) return -1; return state.moods[id] != null ? state.moods[id] : 0.2; }
+function railList() { return V.order.filter(id => { const g = G(id); return g.status === 'settled' || (g.status === 'road' && !state.hidden.road[id]) || state.hidden.arrive[id]; }); }
+function drawMarket() {
+  const m = L.market, P = state.shown.price, small = PORTRAIT;
+  A.paper(ctx, m.x, m.y, m.w, m.h, { flat: true });
+  A.text(ctx, 'Valley Market', m.x + m.w / 2, m.y + (small ? 18 : 28), small ? 19 : 23, '#2f5a40', 'center', A.SLAB, 'bold');
+  // the price track, from the lowest price the market pays to the highest
+  const lo = tune.priceMin, n = tune.priceMax - lo + 1, bw = (m.w - (small ? 20 : 36)) / n, tx = m.x + (small ? 10 : 18), ty = m.y + (small ? 32 : 46), th = small ? 27 : 28;
+  for (let i = lo; i <= tune.priceMax; i++) {
+    const x = tx + (i - lo) * bw, on = i === P;
+    ctx.fillStyle = on ? '#2f5a40' : '#efe6cc'; A.rr(ctx, x + 1.5, ty, bw - 3, th, 3); ctx.fill();
+    ctx.strokeStyle = '#b8a880'; ctx.lineWidth = 1; ctx.stroke();
+    A.text(ctx, String(i), x + bw / 2, ty + th / 2 + 0.5, small ? 16 : 15, on ? '#ffffff' : '#5a4a30', 'center', A.SLAB, 'bold');
+    if (on) { ctx.fillStyle = '#d9a12a'; ctx.fillRect(x + bw / 2 - 5, ty - 7, 10, 7); ctx.fillStyle = '#f9d673'; ctx.fillRect(x + bw / 2 - 5, ty - 7, 10, 2.5); }
+  }
+  // the growers, with a bar for each one's coins (two rows on a phone when the valley fills)
+  const list = railList(), rows = small && list.length > 8 ? 2 : 1, perRow = Math.ceil(list.length / rows);
+  if (rows === 1) A.text(ctx, 'price of a basket, in coins', m.x + m.w / 2, ty + th + (small ? 10 : 12), small ? 13 : 13, '#6a5a40', 'center', A.SERIF, '', 'italic');
+  const r = small ? (rows > 1 ? 11 : 13) : 14, gy0 = m.y + (small ? (rows > 1 ? 82 : 88) : 112), rowH = 31;
+  const gap = Math.min(r * 2.6, (m.w - (small ? 20 : 32)) / Math.max(1, perRow));
+  const maxP = Math.max(100, ...list.map(id => G(id).purse));
+  list.forEach((id, i) => {
+    const row = Math.floor(i / perRow), col = i % perRow, gy = gy0 + row * rowH;
+    const g = G(id), x = m.x + (small ? 10 : 16) + r + col * gap, c = COLOURS[g.colour];
+    A.portrait(ctx, x, gy, r, c, g.face, moodOf(id), { dashed: g.status === 'road' || state.hidden.arrive[id] });
+    if (!small) { // coin bars on a laptop; on a phone the footer needs the room, and the rival card shows fortunes
+      const bh = Math.max(1, 14 * Math.max(0, g.purse) / maxP);
+      ctx.fillStyle = g.purse < 0 ? '#b53a2a' : c[1]; ctx.fillRect(x - 3, gy + r + 18 - bh, 6, bh);
+      ctx.strokeStyle = 'rgba(90,70,40,0.35)'; ctx.lineWidth = 0.8; ctx.strokeRect(x - 3, gy + r + 4, 6, 14);
+    }
+    if (id === 'you') { ctx.strokeStyle = '#b53a2a'; ctx.lineWidth = 2; ctx.beginPath(); ctx.arc(x, gy, r + 3, 0, Math.PI * 2); ctx.stroke(); }
+    zone(x - gap / 2, gy - r - 4, gap, rows > 1 ? rowH : r * 2 + 26, 'rival', id);
+  });
+  // the count agrees with the picture: a dashed portrait is a caravan on the road, counted apart
+  const coming = list.filter(id => G(id).status === 'road' || state.hidden.arrive[id]).length, settled = list.length - coming;
+  A.fitText(ctx, `${settled} growers${coming ? `, ${coming} on the road` : ''} · ${V.S.lastBaskets} baskets last season`, m.x + m.w - (small ? 10 : 18), m.y + m.h - (small ? 9 : 14), small ? 15 : 13, '#4a4030', m.w - (small ? 20 : 30), 'right', A.SERIF, '', 'italic');
+}
+function drawPriceCard(x, y, w, h, flip) {
+  const P = state.shown.price, small = w < 140;
+  for (let i = 3; i >= 1; i--) { ctx.fillStyle = i % 2 ? '#2a4a36' : '#335a42'; A.rr(ctx, x - i * 2, y + i * 3, w, h, 8); ctx.fill(); }
+  ctx.save(); ctx.translate(x + w / 2, y + h / 2); ctx.scale(flip, 1); ctx.rotate(PORTRAIT ? 0 : -0.03);
+  const px = -w / 2, py = -h / 2;
+  A.paper(ctx, px, py, w, h, { r: 8, color: '#fbf5e4' });
+  if (flip > 0.1) {
+    A.text(ctx, `SEASON ${state.shown.season}`, 0, py + (small ? 16 : 24), small ? 10 : 12, '#5a4a30', 'center', A.SANS, 'bold');
+    A.text(ctx, 'Tea', 0, py + (small ? 34 : 50), small ? 18 : 25, '#2f5a40', 'center', A.SLAB, 'bold');
+    const cr = small ? 28 : 44, cy = py + h * 0.55;
+    ctx.fillStyle = '#f3e4c0'; ctx.beginPath(); ctx.arc(0, cy, cr, 0, Math.PI * 2); ctx.fill();
+    ctx.strokeStyle = '#c8a870'; ctx.setLineDash([3, 3]); ctx.lineWidth = 1.5; ctx.stroke(); ctx.setLineDash([]);
+    A.text(ctx, String(P), 0, cy + 3, small ? 40 : 62, '#b53a2a', 'center', A.SLAB, 'bold');
+    A.leaf(ctx, cr * 0.7, cy - cr * 0.65, small ? 7 : 10, 0.6);
+    A.text(ctx, 'a basket', 0, py + h - (small ? 16 : 24), small ? 13 : 17, '#3a2a14', 'center', A.SERIF, '', 'italic');
+  }
+  ctx.restore();
+  // what is in effect: a craze or slump token on the card's corner, with the seasons it has left
+  const fx = (state.cur && state.cur.type !== 'card' && state.phase === 'rivals') || state.phase !== 'rivals' ? (V.S.effectsNow || []) : [];
+  fx.forEach((e, i) => {
+    const tx = x + w - 8 - i * 44, ty = y + h + (PORTRAIT ? 10 : -2); // below the card on a phone, clear of 'a basket'
+    const c = e.kind === 'slump' ? '#6a5a70' : '#b53a2a';
+    ctx.fillStyle = '#fbf5e4'; A.rr(ctx, tx - 40, ty - 13, 44, 26, 13); ctx.fill(); ctx.strokeStyle = c; ctx.lineWidth = 2; ctx.stroke();
+    A.cardIcon(ctx, tx - 26, ty, small ? 9 : 11, e.kind);
+    A.text(ctx, `${e.left}`, tx - 8, ty + 0.5, 15, c, 'center', A.SLAB, 'bold');
+  });
+  if (state.phase === 'plan' && V.S.mods && (V.S.mods.blight || V.S.mods.rains)) {
+    const k = V.S.mods.blight ? 'blight' : 'rains', tx = x + 8, ty = y + h - 2;
+    ctx.fillStyle = k === 'blight' ? '#8a6a30' : '#3d7fb8'; A.rr(ctx, tx - 4, ty - 13, 30, 24, 5); ctx.fill();
+    ctx.fillStyle = '#fbf5e4'; ctx.beginPath(); ctx.arc(tx + 11, ty - 1, 10, 0, Math.PI * 2); ctx.fill();
+    A.cardIcon(ctx, tx + 11, ty - 1, 10, k);
+  }
+}
+/** The deck as the screen shows it: a card the engine has drawn for a season not yet turned on screen
+ *  (during the rivals' turn) still counts as in the pile, so the count drops when the card flips. */
+function shownDeck() {
+  const extra = Math.max(0, V.S.season - state.shown.season);
+  return { deck: extra ? V.S.discard.slice(-extra).concat(V.S.deck) : V.S.deck, discard: extra ? V.S.discard.slice(0, -extra) : V.S.discard };
+}
+function drawDeck() {
+  const d = L.deck, sd = shownDeck(), left = sd.deck.length;
+  const n = Math.min(5, Math.ceil(left / 3));
+  for (let i = n; i >= 0; i--) A.cardBack(ctx, d.x + i * 1.2, d.y - i * 2.2, d.w, d.h, 7);
+  const top = d.y - n * 2.2;
+  ctx.fillStyle = 'rgba(20,10,0,0.55)'; A.rr(ctx, d.x + d.w / 2 - 20, top + d.h - 26, 40, 20, 10); ctx.fill();
+  A.text(ctx, String(left), d.x + d.w / 2, top + d.h - 15.5, 13, '#fbf5e4', 'center', A.SLAB, 'bold');
+  // still to come: each kind's icon and how many are left
+  const kinds = ['craze', 'slump', 'blight', 'wage', 'road', 'rains'];
+  const counts = {}; for (const c of sd.deck) counts[c.kind] = (counts[c.kind] || 0) + 1;
+  const iy = d.y + d.h + 16, cw = 38, perRow = 3;
+  if (PORTRAIT) { // on a phone the counts live behind a tap, on the deck sheet
+    A.text(ctx, 'Deck', d.x + d.w / 2, d.y + d.h + 16, 16, '#fbeedd', 'center', A.SLAB, 'bold');
+    A.text(ctx, 'tap to count', d.x + d.w / 2, d.y + d.h + 36, 13, 'rgba(251,238,221,0.8)', 'center', A.SERIF, '', 'italic');
+  } else kinds.forEach((k, i) => {
+    const cx = d.x - 6 + (i % perRow) * cw + 10, cy = iy + Math.floor(i / perRow) * 24;
+    A.cardIcon(ctx, cx, cy, 11, k, !counts[k]);
+    A.text(ctx, String(counts[k] || 0), cx + 14, cy + 1, 13, counts[k] ? '#fbeedd' : 'rgba(251,238,221,0.4)', 'center', A.SLAB, 'bold');
+  });
+  zone(d.x - 10, d.y - 14, d.w + 20, d.h + (PORTRAIT ? 70 : 76), 'overlay', 'deck');
+}
+function drawSide() {
+  drawMarket();
+  const pc = L.price;
+  const flipK = state.phase === 'post' ? Math.min(1, state.cardT / tune.cardFlip) : (state.cur && state.cur.type === 'card' ? Math.min(1, state.evT / tune.cardFlip) : 1);
+  drawPriceCard(pc.x, pc.y, pc.w, pc.h, Math.abs(Math.cos((1 - flipK) * Math.PI / 2)) || 0.02);
+  drawDeck();
+  // wage token
+  const wg = L.wage;
+  A.woodDisc(ctx, wg.x, wg.y, wg.r);
+  if (!PORTRAIT) {
+    A.text(ctx, 'PICKER', wg.x, wg.y - wg.r * 0.42, wg.r * 0.2, '#4a4030', 'center', A.SANS, 'bold');
+    A.text(ctx, String(V.S.wage), wg.x, wg.y + 2, wg.r * 0.62, V.S.wage > tune.wage ? '#b53a2a' : '#2a2014', 'center', A.SLAB, 'bold');
+    A.text(ctx, 'a season', wg.x, wg.y + wg.r * 0.45, wg.r * 0.22, '#4a4030', 'center', A.SERIF, '', 'italic');
+  } else {
+    A.text(ctx, 'WAGE', wg.x, wg.y - wg.r * 0.38, 9, '#4a4030', 'center', A.SANS, 'bold');
+    A.text(ctx, String(V.S.wage), wg.x, wg.y + 5, 22, V.S.wage > tune.wage ? '#b53a2a' : '#2a2014', 'center', A.SLAB, 'bold');
+  }
+  // purse: coins that stack as they grow
+  const pu = L.purse, coins = you().purse;
+  if (!PORTRAIT) {
+    const stacks = Math.max(1, Math.min(5, Math.ceil(Math.log10(Math.max(10, coins + 1)) * 1.4)));
+    for (let i = 0; i < stacks; i++) A.coinStack(ctx, pu.x - 48 + i * 25, pu.y + 40 - (i % 2) * 8, 3 + ((i * 3 + Math.floor(Math.max(0, coins) / 60)) % 6), 14);
+    plate(pu.x - 66, pu.y + 62, 132, 'YOUR PURSE', `${coins} coins`, coins < 0);
+  } else {
+    A.coinStack(ctx, pu.x - 42, pu.y + 16, 4, 11);
+    plate(pu.x - 26, pu.y - 22, 100, 'YOUR PURSE', `${coins} coins`, coins < 0);
+  }
+  // this season, as placed
+  if ((state.phase === 'plan' || state.phase === 'post') && !PORTRAIT) {
+    const k = asPlacedKept(), pv = L.preview;
+    if (V.S.pending.length) A.fitText(ctx, 'A lease is up: decide it first.', pv.x + pv.w / 2, pv.y + (PORTRAIT ? -20 : 0), PORTRAIT ? 14 : 17, '#ffd9c8', pv.w, 'center', A.SERIF, 'bold', 'italic');
+    else {
+      A.fitText(ctx, `This season, as placed: ${sgn(k)} coins`, pv.x + pv.w / 2, pv.y, PORTRAIT ? 14 : 17, k >= 0 ? '#fbeedd' : '#ffc0b0', pv.w, 'center', A.SERIF, 'bold', 'italic');
+      const cv = contested();
+      if (cv != null) A.fitText(ctx, `If your offer for ${contestedClaim().name} wins: ${sgn(cv)} more`, pv.x + pv.w / 2, pv.y + 26, 15, 'rgba(251,238,221,0.85)', pv.w, 'center', A.SERIF, '', 'italic');
+      if (!PORTRAIT && state.holdSeen === false && V.S.season >= 3 && V.S.season <= 6 && contested() == null) A.text(ctx, 'Hold the bell to run quiet seasons.', pv.x + pv.w / 2, pv.y + 28, 14, 'rgba(251,238,221,0.75)', 'center', A.SERIF, '', 'italic');
+    }
+  }
+  // the bell
+  const bl = L.bell, rg = L.ring, enabled = state.phase === 'plan' && !V.S.pending.length;
+  if (PORTRAIT && (state.phase === 'rivals' || state.phase === 'ledger')) return;
+  const wob = state.phase === 'bell' ? Math.sin(state.phaseT * 30) * Math.max(0, 1 - state.phaseT) * 2 : 0;
+  const glow = enabled && hintFor() === 'bell' ? 0.6 + 0.4 * Math.sin(state.t * 5) : state.fast ? 0.8 : 0;
+  A.bell(ctx, bl.x, bl.y, bl.s, wob, glow);
+  // the hold ring fills while the bell is held
+  if (ptr && ptr.hold && !ptr.usedHold && state.phase === 'plan') { const k = Math.min(1, (state.t - ptr.t0) / tune.holdToRun); ctx.strokeStyle = '#f9d673'; ctx.lineWidth = 4; ctx.beginPath(); ctx.arc(bl.x, bl.y - bl.s * 0.1, bl.s * 0.9, -Math.PI / 2, -Math.PI / 2 + k * Math.PI * 2); ctx.stroke(); }
+  A.button(ctx, rg.x, rg.y, rg.w, rg.h, state.fast ? (PORTRAIT ? 'Running' : 'Running...') : PORTRAIT ? 'Ring' : 'Ring the bell', 'red', PORTRAIT ? 18 : 21, enabled || state.fast);
+  zone(rg.x, rg.y, rg.w, rg.h, enabled ? 'ring' : 'swallow'); if (enabled) zone(bl.x - bl.s, bl.y - bl.s * 0.8, bl.s * 2, bl.s * 1.6, 'ring');
+}
+function plate(x, y, w, label, value, neg) {
+  ctx.save(); ctx.translate(x + w / 2, y + 20); ctx.rotate(-0.03);
+  A.paper(ctx, -w / 2, -20, w, 42, { flat: true, border: false, r: 3 });
+  A.text(ctx, label, 0, -8, 10, '#5a4a30', 'center', A.SANS, 'bold');
+  A.text(ctx, value, 0, 9, 17, neg ? '#b53a2a' : '#2a2014', 'center', A.SLAB, 'bold');
+  ctx.restore();
+}
+function drawMute(at) {
+  const m = at || L.mute;
+  ctx.fillStyle = 'rgba(30,18,8,0.6)'; ctx.beginPath(); ctx.arc(m.x, m.y, m.r, 0, Math.PI * 2); ctx.fill();
+  A.speaker(ctx, m.x, m.y, m.r * 0.9, muted);
+  zone(m.x - m.r, m.y - m.r, m.r * 2, m.r * 2, 'mute');
+}
+function drawBookButton() {
+  const b = L.book, glow = state.bookGlow > 0 ? 0.5 + 0.5 * Math.sin(state.t * 5) : 0;
+  A.book(ctx, b.x, b.y, b.s, glow);
+  const n = Object.keys(state.ideas).length;
+  if (n) { ctx.fillStyle = '#b53a2a'; ctx.beginPath(); ctx.arc(b.x + b.s * 0.7, b.y - b.s * 0.7, 9, 0, Math.PI * 2); ctx.fill(); A.text(ctx, String(n), b.x + b.s * 0.7, b.y - b.s * 0.7 + 0.5, 11, '#fff', 'center', A.SLAB, 'bold'); }
+  zone(b.x - b.s, b.y - b.s, b.s * 2, b.s * 2, 'overlay', 'book');
+}
+
+// ---- The terrace card ----------------------------------------------------------------------------
+function cardRect(t) {
+  const c = L.card, b = L.board;
+  if (PORTRAIT) return { x: (W - c.w) / 2, y: L.dock.y + 2, w: c.w, h: c.h };
+  const [sx, sy] = worldToScreen(...tileXY(t));
+  let x = sx - c.w / 2, y = sy > b.y + b.h * 0.5 ? sy - c.h - 52 : sy + 58;
+  // never over the plaque, its season ribbon or the season pips under it (pips end at plaque bottom + 49)
+  x = Math.max(b.x + 8, Math.min(b.x + b.w - c.w - 8, x));
+  const p = L.plaque, top = x < p.x + p.w + 6 ? Math.max(b.y + 96, p.y + p.h + 56) : b.y + 96;
+  y = Math.max(top, Math.min(b.y + b.h - c.h - 8, y));
+  return { x, y, w: c.w, h: c.h };
+}
+function cardHeader(r, title, colour) {
+  const hb = { x: r.x - 6, y: r.y + 8, w: r.w + 12, h: 32 };
+  ctx.fillStyle = colour;
+  ctx.beginPath(); ctx.moveTo(hb.x, hb.y); ctx.lineTo(hb.x + hb.w, hb.y); ctx.lineTo(hb.x + hb.w - 8, hb.y + hb.h / 2); ctx.lineTo(hb.x + hb.w, hb.y + hb.h); ctx.lineTo(hb.x, hb.y + hb.h); ctx.lineTo(hb.x + 8, hb.y + hb.h / 2); ctx.closePath(); ctx.fill();
+  A.fitText(ctx, title, r.x + r.w / 2, hb.y + hb.h / 2 + 1, 19, '#f6efdc', r.w - 80, 'center', A.SLAB, 'bold');
+  const cx = r.x + r.w - 24, cy = hb.y + hb.h / 2; A.cross(ctx, cx, cy, 10, '#f6efdc'); zone(cx - 18, cy - 18, 36, 36, 'close');
+}
+/** The slots row: each picker's baskets as a chip, what they fetch, and a mark against the wage. */
+function drawSlots(r, t, y, shown, mine, col) {
+  const P = V.S.price, n = tune.maxPickers, sw = (r.w - 40) / n, wage = V.S.wage - (t.imp.track ? tune.trackSave : 0);
+  const price = P + (t.imp.shed ? 1 : 0);
+  for (let i = 0; i < n; i++) {
+    const cx = r.x + 20 + sw * i + sw / 2, cy = y, bk = V.tileMp(t, i + 1, V.S.mods), worth = bk * price;
+    const placed = i < shown, next = mine && i === shown;
+    ctx.fillStyle = placed ? '#efe0bc' : next ? 'rgba(255,230,150,0.55)' : '#f2ead4'; ctx.beginPath(); ctx.arc(cx, cy, 22, 0, Math.PI * 2); ctx.fill();
+    ctx.strokeStyle = next ? '#d9a12a' : '#c8b48a'; ctx.lineWidth = next ? 2.2 : 1.2; if (next) ctx.setLineDash([4, 3]); ctx.stroke(); ctx.setLineDash([]);
+    A.picker(ctx, cx - 3, cy + 14, 0.92, placed ? col : COLOURS.ivory, { ghost: !placed, alpha: placed || next ? 1 : 0.55 });
+    if (PORTRAIT) A.chip(ctx, cx + 17, cy - 10, 15, bk, placed || next ? 'on' : 'off'); // larger on a phone, clear of the picker
+    else A.chip(ctx, cx + 15, cy + 12, 10, bk, placed || next ? 'on' : 'off');
+    // what she fetches, in plain ink: set against the wage, it is the player's to judge before the bell
+    A.text(ctx, String(worth), cx, cy + 38, 17, placed || next ? '#2a2014' : '#9a8a6a', 'center', A.SLAB, 'bold');
+  }
+}
+function drawCard() {
+  const t = state.selected ? V.tileById(state.selected) : null;
+  if (!t || state.phase !== 'plan' || state.overlay || state.fast) return;
+  const r = cardRect(t), P = V.S.price;
+  if (t.kind === 'M') {
+    const h = 96; A.paper(ctx, r.x, r.y, r.w, h, {});
+    A.text(ctx, 'The market', r.x + r.w / 2, r.y + 32, 20, '#2f5a40', 'center', A.SLAB, 'bold');
+    A.text(ctx, `Every basket sells here at ${P}.`, r.x + r.w / 2, r.y + 64, 16, '#3a2a14', 'center', A.SERIF, '', 'italic');
+    zone(r.x, r.y, r.w, h, 'close'); return;
+  }
+  const claimMine = V.S.myClaim && V.S.myClaim.tile === t.id;
+  const mine = t.owner === 'you' || claimMine, free = !t.owner && !claimMine, owner = t.owner && t.owner !== 'you' ? G(t.owner) : null;
+  const pending = V.S.pending.includes(t.id);
+  const S2 = PORTRAIT ? 0.86 : 1; // vertical squeeze on a phone
+  A.paper(ctx, r.x, r.y, r.w, r.h, {});
+  zone(r.x, r.y, r.w, r.h, 'swallow');
+  const title = pending ? `${t.name}: lease up` : mine ? t.name : free ? `${t.name}: free land` : `${owner.name}'s ${t.name}`;
+  cardHeader(r, title, pending ? '#b53a2a' : mine ? '#2f5a40' : free ? '#6a5a3a' : A.mix(COLOURS[owner.colour][1], '#000000', 0.25));
+  // the lease token and the land
+  const ty = r.y + 66 * S2;
+  const ask = V.askFor(t);
+  if (mine && !pending && !claimMine) A.leaseToken(ctx, r.x + 34, ty, 15, t.lease, Math.max(0, t.leaseLeft), tune.leaseSeasons);
+  else if (owner) A.leaseToken(ctx, r.x + 34, ty, 15, t.lease, Math.max(0, t.leaseLeft), tune.leaseSeasons);
+  else A.leaseToken(ctx, r.x + 34, ty, 15, claimMine ? V.S.myClaim.bid : ask, tune.leaseSeasons, tune.leaseSeasons, true);
+  const sub = pending ? `${LAND_NAMES[t.land]} · renews at ${ask} a season`
+    : claimMine ? (t.flag ? `${LAND_NAMES[t.land]} · offers open at the bell; a tie goes to ${G(t.flag.who).name}` : `${LAND_NAMES[t.land]} · yours at the bell`)
+    : mine ? `${LAND_NAMES[t.land]} · lease ${t.lease} a season, paid even if idle`
+    : free ? `${LAND_NAMES[t.land]} · asks ${ask} a season for ${tune.leaseSeasons} seasons`
+    : `${LAND_NAMES[t.land]} · ${owner.name}, ${TEMPERS[owner.temper].word}`;
+  A.fitText(ctx, sub, r.x + 60, ty, 14, '#4a4030', r.w - 80, 'left', A.SERIF, '', 'italic');
+  if (owner) A.portrait(ctx, r.x + r.w - 40, ty, 15, COLOURS[owner.colour], owner.face, moodOf(owner.id));
+  // the slots
+  const shown = mine ? t.pickers : owner ? t.pickers : 0;
+  drawSlots(r, t, r.y + 112 * S2, shown, mine, owner ? COLOURS[owner.colour] : COLOURS.red);
+  let y = r.y + 172 * S2;
+  ctx.strokeStyle = 'rgba(90,70,40,0.35)'; ctx.setLineDash([2, 3]); ctx.beginPath(); ctx.moveTo(r.x + 18, y); ctx.lineTo(r.x + r.w - 18, y); ctx.stroke(); ctx.setLineDash([]);
+  const wage = V.S.wage - (t.imp.track ? tune.trackSave : 0), price = P + (t.imp.shed ? 1 : 0);
+  y += 20 * S2;
+  if (mine && !pending) {
+    const k = t.pickers, bk = V.tileMp(t, k + 1, V.S.mods), worth = bk * price;
+    if (k < tune.maxPickers) {
+      A.text(ctx, `Next picker: ${bk} × ${price} = ${worth}.`, r.x + 20, y, 15, '#2a2014', 'left', A.SERIF);
+      // the wage as a coin beside it, the two set side by side with no verdict: the ledger judges after the bell
+      const wx = r.x + r.w - 66;
+      A.text(ctx, 'Wage', wx - 26, y + 1, 14, '#5a4a30', 'right', A.SERIF, '', 'italic');
+      ctx.fillStyle = '#e7c76a'; ctx.beginPath(); ctx.arc(wx, y, 16, 0, Math.PI * 2); ctx.fill(); ctx.strokeStyle = '#8f600c'; ctx.lineWidth = 1.5; ctx.stroke();
+      A.text(ctx, String(wage), wx, y + 1, 15, '#3a2a14', 'center', A.SLAB, 'bold');
+    } else A.text(ctx, 'Every slot is full.', r.x + 20, y, 15, '#2a2014', 'left', A.SERIF);
+    y += 34 * S2;
+    if (claimMine && t.flag) drawOffer(r, t, y);
+    else if (!claimMine) drawImprovements(r, t, y);
+    const res = V.terrace(t, t.pickers, P, V.S.mods), lease = claimMine ? V.S.myClaim.bid : t.lease;
+    const by = r.y + r.h - 48;
+    A.text(ctx, `keeps ${sgn(res.kept)}`, r.x + 20, by + 10, 15, res.kept >= 0 ? '#2f7a4a' : res.kept >= -lease ? '#3a2a14' : '#b53a2a', 'left', A.SLAB, 'bold');
+    A.text(ctx, `idle ${sgn(-lease)}`, r.x + 20, by + 30, 14, '#5a4a30', 'left', A.SERIF, '', 'italic');
+    if (claimMine) { A.button(ctx, r.x + 126, by + 4, 90, 34, 'Give back', 'cream', 13); zone(r.x + 126, by + 4, 90, 34, 'unclaim'); }
+    A.button(ctx, r.x + r.w - 206, by, 92, 40, 'Call back', 'cream', 15, t.pickers > 0); if (t.pickers > 0) zone(r.x + r.w - 206, by, 92, 40, 'minus');
+    A.button(ctx, r.x + r.w - 106, by, 92, 40, 'Send one', 'green', 15, t.pickers < tune.maxPickers); if (t.pickers < tune.maxPickers) zone(r.x + r.w - 106, by, 92, 40, 'plus');
+  } else if (pending) {
+    const keepNow = V.operating(t, P, V.rule(t, P, V.S.mods), V.S.mods) - ask;
+    A.text(ctx, `Worked well at ${P}, it keeps ${sgn(keepNow)} a season.`, r.x + 20, y, 15, keepNow >= 0 ? '#2f5a40' : '#b53a2a', 'left', A.SERIF, 'bold');
+    if (ask !== t.lease) A.fitText(ctx, ask > t.lease ? `Up from ${t.lease}: land like this earns more now, so the landlord asks more.` : `Down from ${t.lease}: land like this earns less now, so the landlord asks less.`, r.x + 20, y + 26 * S2, 14, '#5a4a30', r.w - 40, 'left', A.SERIF, '', 'italic');
+    const byy = r.y + r.h - 50;
+    A.button(ctx, r.x + r.w - 300, byy, 150, 42, `Renew: ${ask}`, 'green', 17); zone(r.x + r.w - 300, byy, 150, 42, 'renew', t.id);
+    A.button(ctx, r.x + r.w - 140, byy, 122, 42, 'Let it go', 'cream', 17); zone(r.x + r.w - 140, byy, 122, 42, 'letgo', t.id);
+  } else if (free) {
+    const keep = V.wouldKeep(t, P, V.S.mods);
+    A.text(ctx, `Worked well at ${P}, it keeps ${sgn(keep)} a season.`, r.x + 20, y, 15, keep >= 0 ? '#2f5a40' : '#b53a2a', 'left', A.SERIF, 'bold');
+    y += 30 * S2;
+    if (t.flag) { const g = G(t.flag.who); A.portrait(ctx, r.x + 32, y + 4, 13, COLOURS[g.colour], g.face, 0.3); A.text(ctx, `${g.name} wants it too. Higher offer wins.`, r.x + 54, y + 4, 14, '#6a3a1a', 'left', A.SERIF, '', 'italic'); }
+    else if (IMP.some(([k]) => t.imp[k])) { A.text(ctx, 'Improved by an earlier grower.', r.x + 20, y + 4, 14, '#4a4030', 'left', A.SERIF, '', 'italic'); }
+    const can = V.canClaim(t.id), why = can === 'one' ? 'One lease a season' : can === 'purse' ? 'Not enough coins' : null;
+    const by = r.y + r.h - 50;
+    A.button(ctx, r.x + r.w - 196, by, 180, 42, why || (t.flag ? 'Make an offer' : `Lease it: ${ask}`), why ? 'cream' : 'red', 17, !why);
+    if (!why) zone(r.x + r.w - 196, by, 180, 42, 'claim');
+  } else {
+    const k2 = V.terrace(t, t.pickers, P, V.S.mods).kept;
+    A.text(ctx, `As ${owner.name} works it, it keeps ${sgn(k2)} this season.`, r.x + 20, y, 15, '#3a2a14', 'left', A.SERIF, '', 'italic');
+    const st = owner.history.slice(-1)[0];
+    A.text(ctx, `${owner.name}: ${owner.purse} coins, ${V.held(owner.id).length} terraces.`, r.x + 20, y + 30 * S2, 14, '#5a4a30', 'left', A.SERIF, '', 'italic');
+  }
+}
+function drawOffer(r, t, y) {
+  const g = G(t.flag.who), bid = V.S.myClaim.bid;
+  A.portrait(ctx, r.x + 32, y + 4, 14, COLOURS[g.colour], g.face, 0.3);
+  A.text(ctx, `vs ${g.name}`, r.x + 54, y + 4, 14, '#6a3a1a', 'left', A.SERIF, '', 'italic');
+  const bx = r.x + 140;
+  A.button(ctx, bx, y - 12, 34, 32, '−', 'cream', 18, bid > V.askFor(t)); if (bid > V.askFor(t)) zone(bx, y - 12, 34, 32, 'biddown');
+  A.text(ctx, `${bid}`, bx + 64, y + 4, 22, '#b53a2a', 'center', A.SLAB, 'bold');
+  A.button(ctx, bx + 94, y - 12, 34, 32, '+', 'cream', 18); zone(bx + 94, y - 12, 34, 32, 'bidup');
+  A.text(ctx, 'a season, sealed', bx + 138, y + 4, 13, '#4a4030', 'left', A.SERIF, '', 'italic');
+}
+function drawImprovements(r, t, y) {
+  const n = IMP.length, w = (r.w - 40) / n;
+  IMP.forEach(([k, label, costKey], i) => {
+    const x = r.x + 20 + i * w, built = t.imp[k], thisSeason = V.S.built.some(b => b.tile === t.id && b.key === k), can = V.canBuild(t.id, k) === 'ok';
+    ctx.fillStyle = built ? 'rgba(62,122,74,0.18)' : 'rgba(255,250,235,0.6)'; A.rr(ctx, x + 3, y - 15, w - 6, 30, 6); ctx.fill();
+    ctx.strokeStyle = built ? '#2f7a4a' : can ? '#a89c80' : 'rgba(168,156,128,0.4)'; ctx.lineWidth = 1.2; ctx.stroke();
+    A.impIcon(ctx, x + 18, y, 12, k, built || can);
+    A.text(ctx, built ? label : `${label} ${tune[costKey]}`, x + 32, y + 1, 13, built ? '#2f5a40' : can ? '#3a2a14' : '#9a8a6a', 'left', A.SANS, 'bold');
+    if (built) A.tick(ctx, x + w - 18, y, 8);
+    if (thisSeason) zone(x + 3, y - 15, w - 6, 30, 'unbuild', k);
+    else if (!built && can) zone(x + 3, y - 15, w - 6, 30, 'build', k);
+  });
+}
+
+// ---- Hints: the first seasons show the moves ------------------------------------------------
+function hintFor() {
+  if (scene !== 'play' || state.phase !== 'plan' || state.overlay || V.S.season > 2) return null;
+  const mine = myTiles();
+  if (V.S.season === 1) {
+    const t = mine[0]; if (!t) return null;
+    if (state.selected && state.selected !== t.id) return null;
+    if (state.selected !== t.id && t.pickers === 0) return 'tile';
+    // the hand shows the moves, never how many: it points at Send one until a picker is out, then at the bell
+    if (state.selected === t.id && t.pickers === 0) return 'plus';
+    if (t.pickers > 0) return 'bell';
+    return null;
+  }
+  if (!V.S.myClaim && !state.selected) return 'free';
+  return null;
+}
+function drawHint() {
+  const h = hintFor(); if (!h) return;
+  const mine = myTiles();
+  let x, y, label = null;
+  if (h === 'tile') { [x, y] = worldToScreen(...tileXY(mine[0])); y -= 10; label = 'Your terrace'; }
+  if (h === 'plus') { const r = cardRect(mine[0]); x = r.x + r.w - 55; y = r.y + r.h - 20; }
+  if (h === 'bell') { x = L.ring.x + L.ring.w / 2; y = L.ring.y + 20; }
+  if (h === 'free') {
+    const p = V.S.price, f = V.free().filter(t => t.land !== 'H').map(t => ({ t, k: V.wouldKeep(t, p, V.S.mods) })).sort((a, b) => b.k - a.k)[0];
+    if (!f) return; [x, y] = worldToScreen(...tileXY(f.t)); label = 'Free land: tap to lease';
+    if (!inRect(x, y, L.board)) return;
+  }
+  if (label) { ctx.font = A.font(14, A.HAND); const w = ctx.measureText(label).width + 18; ctx.fillStyle = 'rgba(251,245,228,0.95)'; A.rr(ctx, x - w / 2, y - 64, w, 24, 5); ctx.fill(); A.text(ctx, label, x, y - 51, 14, '#3a2a14', 'center', A.HAND); }
+  A.hand(ctx, x + 6, y - 4, 22, state.t);
+}
+
+// ---- The ledger ----------------------------------------------------------------------------------
+function drawLedger() {
+  if (state.phase !== 'ledger') return;
+  const lg = L.ledger, led = state.lastLedger, k = Math.min(1, state.ledgerT / tune.ledgerSlide), e = ease(k);
+  const x = lg.x + (1 - e) * (W - lg.x + 20), y = lg.y, w = lg.w, h = lg.h;
+  ctx.fillStyle = `rgba(20,10,0,${0.25 * e})`; ctx.fillRect(0, 0, W, H);
+  A.paper(ctx, x, y, w, h, { lines: 30, margin: 52, border: false, color: '#fbf7ea' });
+  for (let i = 0; i < 6; i++) { ctx.fillStyle = '#3a2a14'; ctx.beginPath(); ctx.arc(x + 70 + i * (w - 140) / 5, y + 14, 5, 0, Math.PI * 2); ctx.fill(); }
+  zone(x, y, w, h, 'swallow');
+  const small = PORTRAIT, px = x + (small ? 60 : 70);
+  A.text(ctx, 'Ledger', px, y + 48, small ? 30 : 34, '#1f2a44', 'left', A.SLAB, 'bold');
+  A.text(ctx, `season ${led.season}`, px + (small ? 120 : 136), y + 52, small ? 18 : 22, '#1f2a44', 'left', A.HAND);
+  A.text(ctx, `Tea fetched ${led.price} a basket. A picker cost ${led.wage}.`, px, y + 84, small ? 15 : 17, '#2a2a3a', 'left', A.SERIF, '', 'italic');
+  let ty = y + 112;
+  // sealed offers, opened
+  for (const c of led.contests) {
+    const g = G(c.who), t = V.tileById(c.tile);
+    if (c.won) {
+      A.portrait(ctx, px + 12, ty, 12, COLOURS[g.colour], g.face, -0.5);
+      A.fitText(ctx, `${t.name}: your ${c.you} beat ${g.name}'s ${c.them}. Yours.`, px + 32, ty, small ? 15 : 17, '#2f5a40', w - (px - x) - 50, 'left', A.HAND, 'bold');
+      ty += 30; continue;
+    }
+    // outbid: a box of its own, so the loss is plain and nothing about it is charged
+    const bx = px - 10, bw = w - (px - x) - 36, bh = small ? 92 : 78, by = ty - 16;
+    ctx.fillStyle = 'rgba(181,58,42,0.08)'; A.rr(ctx, bx, by, bw, bh, 6); ctx.fill();
+    ctx.strokeStyle = '#b53a2a'; ctx.lineWidth = 2; ctx.stroke();
+    A.portrait(ctx, bx + 26, by + 28, 15, COLOURS[g.colour], g.face, 0.7);
+    A.fitText(ctx, `Outbid for ${t.name}`, bx + 50, by + 22, small ? 19 : 20, '#b53a2a', bw - (small ? 64 : 170), 'left', A.SLAB, 'bold');
+    A.fitText(ctx, c.you === c.them ? `${g.name} also offered ${c.them}, and a tie goes to ${g.name}.` : `${g.name} offered ${c.them} a season. Your ${c.you} lost.`, bx + 50, by + 46, small ? 15 : 16, '#3a2a14', bw - 64, 'left', A.SERIF, '', 'italic');
+    A.fitText(ctx, `It is ${g.name}'s now. You paid nothing for it.`, bx + 50, by + (small ? 70 : 66), small ? 15 : 16, '#3a2a14', bw - 64, 'left', A.SERIF, '', 'italic');
+    if (!small) { ctx.save(); ctx.translate(bx + bw - 66, by + 22); ctx.rotate(-0.08); ctx.strokeStyle = '#b53a2a'; ctx.lineWidth = 2.5; A.rr(ctx, -54, -14, 108, 28, 3); ctx.stroke();
+    A.text(ctx, 'OUTBID', 0, 1, 17, '#b53a2a', 'center', A.SLAB, 'bold'); ctx.restore(); }
+    ty += bh + 6;
+  }
+  const rows = led.rows.you ? led.rows.you.terraces : [];
+  const cols = small ? [['Tea', 50], ['In', 58], ['Wages', 58], ['Lease', 52], ['Kept', 66]] : [['Pickers', 150], ['Tea', 70], ['Takings', 86], ['Wages', 80], ['Lease', 74], ['Kept', 100]];
+  const nameW = small ? w - (px - x) - 284 - 10 : 170;
+  let cx = px + nameW; ty += 12;
+  A.text(ctx, 'Terrace', px, ty, small ? 13 : 15, '#4a4a5a', 'left', A.SANS, 'bold');
+  const colX = [];
+  for (const [c, cw] of cols) { colX.push(cx + cw / 2); A.text(ctx, c, cx + cw / 2, ty, small ? 13 : 15, '#4a4a5a', 'center', A.SANS, 'bold'); cx += cw; }
+  const room = h - (ty - y) - 230;
+  const rh = Math.max(small ? 40 : 34, Math.min(small ? 56 : 50, room / Math.max(1, rows.length)));
+  let ry = ty + (small ? 34 : 34);
+  const fs = small ? 18 : 21;
+  for (const r of rows) {
+    const t = V.tileById(r.tile);
+    A.fitText(ctx, t.name, px, ry - (small ? 8 : 6), small ? 15 : 17, '#1f2a44', nameW - 8, 'left', A.HAND);
+    A.text(ctx, small ? `${LAND_NAMES[r.land]}, ${r.pickers} out` : LAND_NAMES[r.land], px, ry + (small ? 10 : 12), small ? 11 : 12, '#5a5a6a', 'left', A.SERIF, '', 'italic');
+    // pickers as little figures: red ones cost more than they brought
+    if (!small) {
+      const wage = led.wage - (t.imp.track ? tune.trackSave : 0), price = led.price + (t.imp.shed ? 1 : 0);
+      for (let i = 0; i < r.pickers; i++) {
+        const worth = V.tileMp(t, i + 1, V.S.mods) * price, bad = worth < wage;
+        A.picker(ctx, colX[0] - 56 + i * 24, ry + 12, 0.62, bad ? ['#f5b0a0', '#c43a2a', '#7a1a10'] : ['#9fd0a8', '#3e8a52', '#1c4a2c']);
+        if (bad) A.text(ctx, sgn(worth - wage), colX[0] - 56 + i * 24 + 2, ry - 16, 10, '#b53a2a', 'center', A.SANS, 'bold');
+      }
+      if (!r.pickers) A.text(ctx, 'idle', colX[0], ry, 15, '#5a5a6a', 'center', A.HAND);
+    }
+    const vals = small ? [r.baskets, r.takings, -r.wages, -r.lease, r.kept] : [null, r.baskets, r.takings, -r.wages, -r.lease, r.kept];
+    vals.forEach((v, i) => {
+      if (v == null) return;
+      const last = i === vals.length - 1, s = (v < 0 ? '− ' + Math.abs(v) : (last && v > 0 ? '+' : '') + v);
+      A.text(ctx, s, colX[i], ry, last ? fs + 2 : fs, last ? (v < 0 ? '#b53a2a' : '#2f7a4a') : '#1f2a44', 'center', A.HAND, last ? 'bold' : '');
+    });
+    // after the bell, and only now, a word on what the pickers did: the verdict the card held back
+    const note = (s, c, dy) => A.text(ctx, s, x + w - 18, ry + dy * (small ? 16 : 17), small ? 11 : 12, c, 'right', A.HAND, 'bold');
+    if (r.kept < 0 && r.kept !== r.idleKept) note(`idle: ${sgn(r.idleKept)}`, '#8a3a2a', 1);
+    if (r.pickers !== r.ruleN && r.kept < r.ruleKept) note(r.ruleN === 0 ? `idle would keep ${sgn(r.ruleKept)}` : `${r.ruleN} out would keep ${sgn(r.ruleKept)}`, '#8a3a2a', -1);
+    else if (r.pickers === r.ruleN) note(r.pickers ? 'each picker paid' : 'idle lost least', '#2f7a4a', -1);
+    ry += rh;
+  }
+  if (!rows.length) { A.text(ctx, 'No terraces this season.', px, ry, 18, '#5a5a6a', 'left', A.HAND); ry += rh; }
+  ctx.strokeStyle = '#1f2a44'; ctx.lineWidth = 1.5; ctx.beginPath(); ctx.moveTo(px, ry - rh / 2 + 6); ctx.lineTo(x + w - 24, ry - rh / 2 + 6); ctx.stroke();
+  const tot = led.rows.you ? led.rows.you.kept : 0;
+  A.text(ctx, 'This season you kept', px, ry + 8, small ? 17 : 20, '#1f2a44', 'left', A.HAND);
+  A.text(ctx, (tot >= 0 ? '+' : '− ') + Math.abs(tot), colX[colX.length - 1], ry + 8, fs + 6, tot >= 0 ? '#2f7a4a' : '#b53a2a', 'center', A.HAND, 'bold');
+  ctx.strokeStyle = tot >= 0 ? '#2f7a4a' : '#b53a2a'; ctx.lineWidth = 2; ctx.beginPath(); ctx.ellipse(colX[colX.length - 1], ry + 8, 40, 20, -0.05, 0, Math.PI * 2); ctx.stroke();
+  let ny = ry + (small ? 46 : 44);
+  // the valley's harvest, which sets the next price
+  const prevB = V.S.history.length > 1 ? V.S.history[V.S.history.length - 2].baskets : tune.openingBaskets;
+  A.text(ctx, `The valley picked ${led.baskets} baskets${led.baskets > prevB ? ', more than last season.' : led.baskets < prevB ? ', fewer than last season.' : '.'}`, px, ny, small ? 14 : 16, '#2a2a3a', 'left', A.SERIF, '', 'italic');
+  ny += small ? 30 : 34;
+  if (state.ideaNote) {
+    const n = state.ideaNote;
+    ctx.fillStyle = 'rgba(255,240,180,0.6)'; A.rr(ctx, px - 8, ny - 18, w - (px - x) - 24, 40, 6); ctx.fill(); ctx.strokeStyle = '#d9a12a'; ctx.lineWidth = 1.5; ctx.stroke();
+    A.book(ctx, px + 12, ny + 2, 12);
+    A.fitText(ctx, `New almanac page: ${n.title}`, px + 34, ny + 2, small ? 15 : 17, '#8f600c', w - (px - x) - 70, 'left', A.SLAB, 'bold');
+    zone(px - 8, ny - 18, w - (px - x) - 24, 40, 'overlay', 'book');
+  }
+  const bw = 240, bx = x + w - bw - (PORTRAIT ? 28 : 64), by = y + h - 64; // clear of the mute button on a laptop
+  A.button(ctx, bx, by, bw, 46, 'Watch the valley', 'red', 19);
+  zone(bx, by, bw, 46, 'continue');
+}
+
+// ---- The rivals' turn: captions and the season card ------------------------------------------------
+function drawCaption() {
+  if (state.phase !== 'rivals' || !state.caption) return;
+  const c = L.caption, cap = state.caption, k = Math.min(1, cap.t / 0.25);
+  ctx.save(); ctx.globalAlpha = k;
+  A.paper(ctx, c.x, c.y, c.w, c.h, { flat: true, r: 6 });
+  let tx = c.x + 18;
+  if (cap.who) { const g = G(cap.who); A.portrait(ctx, c.x + 38, c.y + c.h / 2, PORTRAIT ? 24 : 26, COLOURS[g.colour], g.face, cap.mood); tx = c.x + 76; }
+  const fsz = PORTRAIT ? 16 : 17, maxW = c.x + c.w - tx - 74;
+  const lines = A.wrap(ctx, cap.text, maxW, fsz, A.SERIF, 'bold');
+  const ql = cap.quote ? A.wrap(ctx, `"${cap.quote}"`, maxW, fsz - 1, A.SERIF, '', 'italic') : [];
+  const all = lines.map(s => [s, 'bold', '']).concat(ql.map(s => [s, '', 'italic'])).slice(0, 4);
+  all.forEach(([s, wt, st], i) => A.text(ctx, s, tx, c.y + c.h / 2 + (i - (all.length - 1) / 2) * (fsz + 4), i >= lines.length ? fsz - 1 : fsz, i >= lines.length ? '#6a4a2a' : '#2a2014', 'left', A.SERIF, wt, st));
+  ctx.restore();
+  A.button(ctx, c.x + c.w - 66, c.y + c.h / 2 - 17, 56, 34, 'Next', 'cream', 14);
+  zone(c.x + c.w - 66, c.y + c.h / 2 - 17, 56, 34, 'skip');
+  A.text(ctx, "The valley's turn", c.x + 12, c.y - 10, 13, '#fbeedd', 'left', A.SERIF, 'bold', 'italic');
+}
+function drawFlyCard() {
+  const f = state.flyCard; if (!f) return;
+  const card = f.card, fair = card.kind === 'fair';
+  const dur = (fair ? 0.9 : 2.3) * (state.fast ? tune.fastBeat : 1);
+  const k = Math.min(1, f.t / Math.min(0.45, dur * 0.3)), out = f.t > dur - 0.35 ? Math.min(1, (f.t - (dur - 0.35)) / 0.35) : 0;
+  const d = L.deck, w = PORTRAIT ? 280 : 320, h = PORTRAIT ? 250 : 270;
+  const cx = (d.x + d.w / 2) + (W / 2 - (d.x + d.w / 2)) * ease(k), cy = (d.y + d.h / 2) + (H / 2 - (d.y + d.h / 2)) * ease(k);
+  const s = (0.25 + 0.75 * ease(k)) * (fair ? 0.7 : 1);
+  if (!fair) { ctx.fillStyle = `rgba(20,10,0,${0.35 * k * (1 - out)})`; ctx.fillRect(0, 0, W, H); }
+  ctx.save(); ctx.globalAlpha = 1 - out; ctx.translate(cx, cy); ctx.scale(s, s); ctx.rotate(0.05 * (1 - k));
+  const col = card.kind === 'craze' ? '#b53a2a' : card.kind === 'slump' ? '#6a5a70' : card.kind === 'blight' ? '#8a6a30' : card.kind === 'rains' ? '#3d7fb8' : card.kind === 'road' ? '#6b4a2f' : card.kind === 'wage' ? '#b53a2a' : '#3e6a4a';
+  A.paper(ctx, -w / 2, -h / 2, w, h, { r: 10, color: '#fbf5e4', borderColor: col });
+  A.text(ctx, `SEASON ${V.S.season}`, 0, -h / 2 + 26, 12, '#5a4a30', 'center', A.SANS, 'bold');
+  A.text(ctx, card.title, 0, -h / 2 + 56, 30, col, 'center', A.SLAB, 'bold');
+  A.cardArt(ctx, 0, 8, 64, card.kind);
+  A.text(ctx, card.line, 0, h / 2 - 30, 18, '#3a2a14', 'center', A.SERIF, '', 'italic');
+  ctx.restore();
+}
+
+// ---- Overlays: the almanac, the deck, a rival, the code keypad ------------------------------------
+function overlayBox(w, h) {
+  ctx.fillStyle = 'rgba(20,10,0,0.55)'; ctx.fillRect(0, 0, W, H);
+  const x = (W - w) / 2, y = (H - h) / 2;
+  A.paper(ctx, x, y, w, h, { color: '#fbf7ea' });
+  zone(0, 0, W, H, 'close'); zone(x, y, w, h, 'swallow');
+  const cx = x + w - 28, cy = y + 28; A.cross(ctx, cx, cy, 12, '#5a4a30'); zone(cx - 20, cy - 20, 40, 40, 'close');
+  return { x, y, w, h };
+}
+function drawAlmanac() {
+  const b = overlayBox(PORTRAIT ? 460 : 900, PORTRAIT ? 960 : 600);
+  A.text(ctx, "The grower's almanac", b.x + b.w / 2, b.y + 44, PORTRAIT ? 24 : 30, '#2f5a40', 'center', A.SLAB, 'bold');
+  const cols = PORTRAIT ? 1 : 2, pw = (b.w - 60 - (cols - 1) * 20) / cols, ph = PORTRAIT ? 200 : 236;
+  PAGES.forEach((p, i) => {
+    const x = b.x + 30 + (i % cols) * (pw + 20), y = b.y + 80 + Math.floor(i / cols) * (ph + 18);
+    const open = !!state.ideas[p.key];
+    ctx.fillStyle = open ? 'rgba(255,248,225,0.9)' : 'rgba(200,190,160,0.35)'; A.rr(ctx, x, y, pw, ph, 8); ctx.fill();
+    ctx.strokeStyle = open ? '#d9a12a' : 'rgba(150,130,100,0.5)'; ctx.lineWidth = 1.5; ctx.stroke();
+    pagePicture(p.key, x + 70, y + ph / 2 - (PORTRAIT ? 6 : 10), open);
+    if (!open) { A.lock(ctx, x + pw / 2 + 50, y + ph / 2 - 8, 26); A.text(ctx, 'Keep growing to open this page.', x + pw / 2 + 50, y + ph / 2 + 32, 14, '#7a6a4a', 'center', A.SERIF, '', 'italic'); return; }
+    A.fitText(ctx, p.title, x + 140, y + 28, PORTRAIT ? 18 : 20, '#8f600c', pw - 160, 'left', A.SLAB, 'bold');
+    A.wrap(ctx, p.text, pw - 160, PORTRAIT ? 14.5 : 15.5, A.SERIF).forEach((l, j) => A.text(ctx, l, x + 140, y + 58 + j * (PORTRAIT ? 19 : 21), PORTRAIT ? 14.5 : 15.5, '#2a2014', 'left', A.SERIF));
+  });
+}
+/** A small picture for each almanac page, drawn from the game's own pieces. */
+function pagePicture(key, x, y, open) {
+  ctx.save(); if (!open) ctx.globalAlpha = 0.35;
+  if (key === 'mp') { [9, 6, 3].forEach((n, i) => { A.picker(ctx, x - 34 + i * 30, y + 24, 0.9, COLOURS.red); A.chip(ctx, x - 22 + i * 30, y + 26, 10, n); }); ctx.strokeStyle = '#b53a2a'; ctx.setLineDash([4, 3]); ctx.beginPath(); ctx.moveTo(x - 50, y - 4); ctx.lineTo(x + 50, y - 4); ctx.stroke(); ctx.setLineDash([]); A.text(ctx, 'wage', x + 36, y - 14, 12, '#b53a2a', 'center', A.HAND); }
+  if (key === 'shut') { A.leaseToken(ctx, x - 20, y, 22, 24, 3, 4); A.lock(ctx, x + 24, y - 18, 18, '#6a5a3a'); A.picker(ctx, x + 30, y + 40, 0.8, COLOURS.ivory, { ghost: true }); }
+  if (key === 'entry') { A.caravan(ctx, x - 20, y + 10, 1.1, COLOURS.plum, 0.3); A.caravan(ctx, x + 22, y + 30, 0.9, COLOURS.teal, 0.6); ctx.strokeStyle = '#b53a2a'; ctx.lineWidth = 3; ctx.beginPath(); ctx.moveTo(x - 40, y - 40); ctx.lineTo(x + 40, y - 20); ctx.stroke(); }
+  if (key === 'rent') { ctx.fillStyle = '#3e9e62'; ctx.fillRect(x - 40, y - 10, 30, 50); ctx.fillStyle = '#d9a12a'; ctx.fillRect(x + 10, y + 36, 30, 4); A.text(ctx, 'river', x - 25, y + 52, 11, '#3a2a14', 'center', A.HAND); A.text(ctx, 'hill', x + 25, y + 52, 11, '#3a2a14', 'center', A.HAND); A.coinStack(ctx, x - 25, y - 18, 4, 9); }
+  ctx.restore();
+}
+function drawDeckSheet() {
+  const b = overlayBox(PORTRAIT ? 440 : 620, PORTRAIT ? 560 : 500);
+  A.text(ctx, 'The season deck', b.x + b.w / 2, b.y + 44, 26, '#2f5a40', 'center', A.SLAB, 'bold');
+  const sd = shownDeck();
+  A.text(ctx, `${sd.deck.length} cards left, one a season`, b.x + b.w / 2, b.y + 74, 15, '#4a4030', 'center', A.SERIF, '', 'italic');
+  const counts = {}, drawn = {};
+  for (const c of sd.deck) counts[c.kind] = (counts[c.kind] || 0) + 1;
+  for (const c of sd.discard) drawn[c.kind] = (drawn[c.kind] || 0) + 1;
+  DECK.forEach((d, i) => {
+    const y = b.y + 112 + i * (PORTRAIT ? 58 : 50), x = b.x + 40;
+    A.cardIcon(ctx, x + 14, y, 15, d.kind, !counts[d.kind]);
+    A.text(ctx, d.title, x + 44, y - 8, 17, counts[d.kind] ? '#2a2014' : '#9a8a6a', 'left', A.SLAB, 'bold');
+    A.text(ctx, d.line, x + 44, y + 12, 14, counts[d.kind] ? '#4a4030' : '#9a8a6a', 'left', A.SERIF, '', 'italic');
+    for (let j = 0; j < d.n; j++) { const on = j < (counts[d.kind] || 0); ctx.fillStyle = on ? '#2f5a40' : 'rgba(120,100,70,0.25)'; A.rr(ctx, b.x + b.w - 40 - (d.n - j) * 16, y - 10, 12, 18, 2); ctx.fill(); }
+  });
+}
+function drawRivalCard() {
+  const g = G(state.rivalId); if (!g) { state.overlay = null; return; }
+  const b = overlayBox(PORTRAIT ? 420 : 460, 330), c = COLOURS[g.colour];
+  A.portrait(ctx, b.x + 80, b.y + 92, 50, c, g.face, moodOf(g.id));
+  A.text(ctx, g.name, b.x + 150, b.y + 64, 28, c[2], 'left', A.SLAB, 'bold');
+  A.text(ctx, g.you ? 'you' : `the ${TEMPERS[g.temper].word} one`, b.x + 150, b.y + 94, 16, '#4a4030', 'left', A.SERIF, '', 'italic');
+  const line = g.you ? '' : (g.bust ? g.lines.out : (state.moods[g.id] || 0) >= 0 ? g.lines.up : g.lines.down);
+  if (line) A.fitText(ctx, `"${line}"`, b.x + 150, b.y + 124, 15, '#6a4a2a', b.w - 180, 'left', A.SERIF, '', 'italic');
+  A.text(ctx, `${g.purse} coins · ${V.held(g.id).length} terraces`, b.x + 40, b.y + 180, 17, '#2a2014', 'left', A.SLAB, 'bold');
+  // their fortunes, season by season, on the whole game's axis from the coins they came with, your own
+  // purse faint beside it: even in season 2 the chart says something (who is ahead, and how fast)
+  const series = who => { const q = G(who); return [[Math.max(0, q.arrived - 1), q.startPurse]].concat(q.history.map(x => [x.season, x.purse])); };
+  const hs = series(g.id), ys = g.you ? [] : series('you');
+  const gx = b.x + 54, gy = b.y + 204, gw = b.w - 94, gh = 76, n = tune.seasons;
+  const all = hs.concat(ys).map(p => p[1]), mx = Math.max(100, ...all), mn = Math.min(0, ...all);
+  const X = s => gx + s / n * gw, Y = v => gy + gh - (v - mn) / (mx - mn) * gh;
+  ctx.strokeStyle = 'rgba(90,70,40,0.3)'; ctx.lineWidth = 1; ctx.strokeRect(gx, gy, gw, gh);
+  ctx.beginPath(); ctx.moveTo(gx, Y(0)); ctx.lineTo(gx + gw, Y(0)); ctx.stroke();
+  A.text(ctx, '0', gx - 6, Y(0), 11, '#7a6a4a', 'right', A.SANS);
+  A.text(ctx, String(Math.round(mx)), gx - 6, gy + 4, 11, '#7a6a4a', 'right', A.SANS);
+  A.text(ctx, 'start', gx, gy + gh + 12, 11, '#7a6a4a', 'center', A.SANS);
+  A.text(ctx, `season ${n}`, gx + gw, gy + gh + 12, 11, '#7a6a4a', 'right', A.SANS);
+  const plot = (pts, col, w, dots) => {
+    ctx.strokeStyle = col; ctx.lineWidth = w; ctx.beginPath(); pts.forEach(([s, v], i) => i ? ctx.lineTo(X(s), Y(v)) : ctx.moveTo(X(s), Y(v))); ctx.stroke();
+    if (dots) pts.forEach(([s, v]) => { ctx.fillStyle = col; ctx.beginPath(); ctx.arc(X(s), Y(v), 3.5, 0, Math.PI * 2); ctx.fill(); });
+  };
+  if (ys.length) plot(ys, 'rgba(196,70,43,0.55)', 2, false);
+  plot(hs, c[1], 3, true);
+  const [ls, lv] = hs[hs.length - 1];
+  A.text(ctx, String(lv), X(ls) + 8, Y(lv) - 2, 13, c[2], 'left', A.SLAB, 'bold');
+  if (ys.length) A.text(ctx, `coins: ${g.name}, and you in red`, gx + gw / 2, gy + gh + 12, 12, '#6a5a40', 'center', A.SERIF, '', 'italic');
+}
+function drawKeypad() {
+  const b = overlayBox(PORTRAIT ? 440 : 560, PORTRAIT ? 520 : 440), typed = state.typed || '';
+  A.text(ctx, 'Enter a valley code', b.x + b.w / 2, b.y + 44, 24, '#2f5a40', 'center', A.SLAB, 'bold');
+  for (let i = 0; i < 6; i++) {
+    const sx = b.x + b.w / 2 - 3 * 50 + i * 50 + 3, sy = b.y + 80;
+    ctx.fillStyle = i < typed.length ? '#f3e4c0' : 'rgba(200,190,160,0.4)'; A.rr(ctx, sx, sy, 44, 52, 6); ctx.fill(); ctx.strokeStyle = i === typed.length ? '#d9a12a' : '#a89c80'; ctx.lineWidth = 1.5; ctx.stroke();
+    if (typed[i]) A.text(ctx, typed[i], sx + 22, sy + 27, 28, '#3a2410', 'center', A.SLAB, 'bold');
+  }
+  const wantVowel = typed.length % 2 === 1, keys = typed.length >= 6 ? [] : (wantVowel ? 'AEIOU' : 'BDGHKLMNPRST').split('');
+  const per = PORTRAIT ? 6 : 6, kw = PORTRAIT ? 60 : 72, kh = 50;
+  keys.forEach((k, i) => {
+    const row = Math.floor(i / per), col = i % per, n = Math.min(per, keys.length - row * per);
+    const kx = b.x + b.w / 2 - n * kw / 2 + col * kw + 4, ky = b.y + 160 + row * (kh + 10);
+    A.button(ctx, kx, ky, kw - 8, kh, k, 'wood', 22); zone(kx, ky, kw - 8, kh, 'key', k);
+  });
+  const ok = typed.length === 6 && E.decode(typed) != null;
+  A.button(ctx, b.x + 30, b.y + b.h - 76, 120, 46, 'Delete', 'cream', 18, typed.length > 0); if (typed.length) zone(b.x + 30, b.y + b.h - 76, 120, 46, 'del');
+  if (ok) {
+    const th = thumb(typed), tw = PORTRAIT ? 300 : 320, thh = tw * th.height / th.width;
+    ctx.drawImage(th, b.x + (b.w - tw) / 2, b.y + 150, tw, thh);
+    A.text(ctx, valleyName(typed), b.x + b.w / 2, b.y + 150 + thh + 20, 18, '#2a2014', 'center', A.SLAB, 'bold');
+  }
+  A.button(ctx, b.x + b.w - 190, b.y + b.h - 76, 160, 46, 'Play it', 'red', 20, ok); if (ok) zone(b.x + b.w - 190, b.y + b.h - 76, 160, 46, 'playcode');
+}
+function drawOverlay() {
+  if (state.overlay === 'book') drawAlmanac();
+  if (state.overlay === 'deck') drawDeckSheet();
+  if (state.overlay === 'rival') drawRivalCard();
+  if (state.overlay === 'keypad') drawKeypad();
+}
+
+// ---- Scenes ---------------------------------------------------------------------------------------
+function drawPlay() {
+  A.table(ctx, W, H, Math.min(2, VIEW.r));
+  drawBoard();
+  if (PORTRAIT) { ctx.fillStyle = 'rgba(30,16,6,0.35)'; ctx.fillRect(0, L.dock.y, W, L.dock.h); }
+  drawPlaque();
+  drawSide();
+  if (PORTRAIT && !(state.selected && state.phase === 'plan' && !state.fast) && state.phase !== 'rivals') {
+    const d = L.dock;
+    if (state.phase === 'plan' || state.phase === 'post') {
+      A.paper(ctx, 14, d.y + 14, W - 28, 150, { flat: true });
+      const k = asPlacedKept();
+      A.text(ctx, V.S.pending.length ? 'A lease is up.' : 'Your move', W / 2, d.y + 40, 18, '#2f5a40', 'center', A.SLAB, 'bold');
+      if (V.S.pending.length) A.text(ctx, 'Tap the ? terrace to decide.', W / 2, d.y + 74, 16, '#2a2014', 'center', A.SERIF);
+      else {
+        ['Tap a terrace to send pickers.', 'Tap free land to lease it.'].forEach((l, i) => A.text(ctx, l, W / 2, d.y + 70 + i * 24, 16, '#2a2014', 'center', A.SERIF));
+        const cv = contested();
+        A.text(ctx, `As placed: ${sgn(k)} coins this season`, W / 2, d.y + (cv != null ? 122 : 130), 16, k >= 0 ? '#2f5a40' : '#b53a2a', 'center', A.SERIF, 'bold', 'italic');
+        if (cv != null) A.fitText(ctx, `If your offer wins: ${sgn(cv)} more`, W / 2, d.y + 145, 15, '#5a4a30', W - 60, 'center', A.SERIF, '', 'italic');
+      }
+      if (V.S.season >= 3 && !state.holdSeen && !V.S.pending.length) A.text(ctx, 'Hold Ring to run quiet seasons.', W / 2, d.y + 190, 15, 'rgba(251,238,221,0.8)', 'center', A.SERIF, '', 'italic');
+    }
+  }
+  drawBookButton();
+  drawCard();
+  drawHint();
+  drawFlyCard();
+  drawLedger();
+  drawCaption();
+  drawMute();
+  drawOverlay();
+}
+function drawTitle() {
+  if (!V) reset();
+  A.table(ctx, W, H, Math.min(2, VIEW.r));
+  if (mapDirty || !mapLayer) buildMap();
+  ctx.save(); ctx.globalAlpha = 0.9;
+  const s = PORTRAIT ? 0.62 : 0.78, mw = MAPW() * s, mh = MAPH() * s;
+  ctx.drawImage(mapLayer, (W - mw) / 2, PORTRAIT ? 300 : (H - mh) / 2 + 40, mw, mh); ctx.restore();
+  ctx.fillStyle = 'rgba(20,10,0,0.45)'; ctx.fillRect(0, 0, W, H);
+  const pw = PORTRAIT ? 420 : 560, ph = PORTRAIT ? 104 : 118, px = (W - pw) / 2, py = PORTRAIT ? 34 : 26;
+  A.plaque(ctx, px, py, pw, ph);
+  A.leaf(ctx, px + (PORTRAIT ? 52 : 72), py + ph / 2, PORTRAIT ? 24 : 30, -0.6, '#6cb84a', '#2a5a1e');
+  A.text(ctx, TITLE, W / 2 + 26, py + ph / 2 + 4, PORTRAIT ? 56 : 72, '#f6efdc', 'center', A.SLAB, 'bold');
+  // the sheet: the goal and the three moves
+  const sw = PORTRAIT ? 440 : 1060, sh = PORTRAIT ? 860 : 520, sx = (W - sw) / 2, sy = PORTRAIT ? 160 : 168;
+  A.paper(ctx, sx, sy, sw, sh, {});
+  A.fitText(ctx, `Grow tea for ${tune.seasons} seasons. End with the most coins.`, W / 2, sy + 40, PORTRAIT ? 19 : 23, '#2a2014', sw - 40, 'center', A.SERIF, 'bold');
+  const steps = [['picker', 'Send pickers while they pay.'], ['flag', 'Lease land. Outbid rivals.'], ['bell', 'Ring the bell. Hold it to hurry.']];
+  steps.forEach(([ic, s], i) => {
+    const cx = PORTRAIT ? sx + 50 : sx + 80 + i * (sw - 120) / 3, cy = PORTRAIT ? sy + 92 + i * 52 : sy + 96;
+    if (ic === 'picker') A.picker(ctx, cx, cy + 16, 1.0, COLOURS.red);
+    if (ic === 'flag') A.flag(ctx, cx - 4, cy + 18, 1.0, COLOURS.red, 'Y', 0);
+    if (ic === 'bell') A.bell(ctx, cx, cy, 20, 0, 0);
+    A.text(ctx, s, cx + 30, cy + 2, PORTRAIT ? 16 : 17, '#2a2014', 'left', A.SERIF);
+  });
+  // choose a valley
+  const vy = PORTRAIT ? sy + 260 : sy + 150;
+  A.text(ctx, 'Choose a valley', W / 2, vy, PORTRAIT ? 18 : 20, '#2f5a40', 'center', A.SLAB, 'bold');
+  const cards = VALLEYS.map(v => ({ code: v.code, name: v.name }));
+  const cw = PORTRAIT ? 196 : 228, ch = PORTRAIT ? 176 : 208, gap = PORTRAIT ? 12 : 22;
+  const all = cards.concat([{ code: null, name: 'A new valley' }]);
+  all.forEach((c, i) => {
+    const col = PORTRAIT ? i % 2 : i, row = PORTRAIT ? Math.floor(i / 2) : 0;
+    const n = PORTRAIT ? 2 : all.length, x = W / 2 - (n * cw + (n - 1) * gap) / 2 + col * (cw + gap), y = vy + 22 + row * (ch + gap);
+    ctx.fillStyle = 'rgba(255,250,235,0.85)'; A.rr(ctx, x, y, cw, ch, 8); ctx.fill(); ctx.strokeStyle = '#a89c80'; ctx.lineWidth = 1.5; ctx.stroke();
+    if (c.code) {
+      const th = thumb(c.code), tw = cw - 20, thh = tw * th.height / th.width;
+      ctx.drawImage(th, x + 10, y + 10, tw, Math.min(thh, ch - 64));
+      A.fitText(ctx, c.name, x + cw / 2, y + ch - 40, PORTRAIT ? 17 : 19, '#2a2014', cw - 20, 'center', A.SLAB, 'bold');
+      A.text(ctx, c.code, x + cw / 2, y + ch - 17, 13, '#7a6a4a', 'center', A.SANS, 'bold');
+      zone(x, y, cw, ch, 'valley', c.code);
+    } else {
+      ctx.fillStyle = 'rgba(62,106,74,0.12)'; A.rr(ctx, x + 10, y + 10, cw - 20, ch - 64, 6); ctx.fill();
+      A.text(ctx, '?', x + cw / 2, y + (ch - 54) / 2 + 6, 64, '#3e6a4a', 'center', A.SLAB, 'bold');
+      A.text(ctx, c.name, x + cw / 2, y + ch - 40, PORTRAIT ? 17 : 19, '#2a2014', 'center', A.SLAB, 'bold');
+      A.text(ctx, 'never seen before', x + cw / 2, y + ch - 17, 13, '#7a6a4a', 'center', A.SERIF, '', 'italic');
+      zone(x, y, cw, ch, 'newvalley');
+    }
+  });
+  const ky = PORTRAIT ? vy + 22 + 2 * (ch + gap) + 4 : vy + 22 + ch + 22;
+  A.button(ctx, W / 2 - 120, ky, 240, 46, 'Enter a friend\'s code', 'wood', 18); zone(W / 2 - 120, ky, 240, 46, 'keypad');
+  // on a phone the sheet reaches the bottom, so the hint sits on the sheet under the code button, clear of the mute button
+  if (PORTRAIT) A.text(ctx, 'Drag the board to look around.', W / 2, ky + 46 + 40, 16, '#5a4a30', 'center', A.SERIF, '', 'italic');
+  else A.text(ctx, 'Drag the board to look around. Enter rings the bell. M mutes.', W / 2, H - 18, 14, '#fbeedd', 'center', A.SERIF, '', 'italic');
+  drawMute(PORTRAIT ? { x: W - 30, y: H - 30, r: 18 } : null);
+  if (state.overlay === 'keypad') drawKeypad();
+}
+
+/** A whole number with its sign, using a true minus sign. */
+function sgn(n) { return (n >= 0 ? '+' : '−') + Math.abs(n); }
+
+// ---- The end card ---------------------------------------------------------------------------
+const NOUN = { R: 'River', V: 'Meadow', H: 'Hill' };
+function titleFor(rank) {
+  const ys = Object.values(V.S.youTerraces), by = { R: 0, V: 0, H: 0 };
+  for (const t of ys) by[t.land] += t.seasons;
+  const land = Object.keys(by).sort((a, b) => by[b] - by[a])[0];
+  const rankWord = rank === 1 ? 'Baron' : rank <= 3 ? 'Master' : rank <= 6 ? 'Grower' : 'Dreamer';
+  return `${NOUN[land]} ${rankWord}`;
+}
+function drawResults() {
+  drawPlay();
+  const k = ease(Math.min(1, state.endT / 0.6));
+  ctx.fillStyle = `rgba(20,10,0,${0.55 * k})`; ctx.fillRect(0, 0, W, H);
+  const pw = PORTRAIT ? 468 : 1240, ph = PORTRAIT ? 1024 : 704, px = (W - pw) / 2, py = (H - ph) / 2 + (1 - k) * 60;
+  A.paper(ctx, px, py, pw, ph, { color: '#fbf7ea' });
+  zone(px, py, pw, ph, 'swallow');
+  const Hs = V.S.history, st = V.standings(), me = st.find(x => x.id === 'you');
+  A.fitText(ctx, `${tune.seasons} seasons in ${valleyName(code)}`, px + pw / 2, py + (PORTRAIT ? 34 : 38), PORTRAIT ? 24 : 30, '#2f5a40', pw - 60, 'center', A.SLAB, 'bold');
+  // your place and title
+  const tb = PORTRAIT ? { x: px + 24, y: py + 64, w: pw - 48 } : { x: px + 790, y: py + 70, w: 420 };
+  A.portrait(ctx, tb.x + 36, tb.y + 36, 32, COLOURS.red, 0, me.rank <= 3 ? 1 : me.rank <= 6 ? 0.3 : -0.4);
+  A.text(ctx, titleFor(me.rank), tb.x + 82, tb.y + 22, PORTRAIT ? 24 : 28, '#b53a2a', 'left', A.SLAB, 'bold');
+  A.text(ctx, `${ordinal(me.rank)} of ${st.length} growers · ${me.purse} coins`, tb.x + 82, tb.y + 52, PORTRAIT ? 15 : 17, '#2a2014', 'left', A.SERIF, 'bold', 'italic');
+  // the standings
+  const list = st.slice(0, 5);
+  if (!list.find(x => x.id === 'you')) list[list.length - 1] = me;
+  list.forEach((s, i) => {
+    const g = G(s.id), yy = tb.y + 96 + i * (PORTRAIT ? 30 : 34);
+    A.text(ctx, String(s.rank), tb.x + 10, yy, 15, '#7a6a4a', 'center', A.SLAB, 'bold');
+    A.portrait(ctx, tb.x + 38, yy, 12, COLOURS[g.colour], g.face, s.bust ? -1 : 0.4);
+    A.text(ctx, g.you ? 'You' : g.name + (s.bust ? ' (bust)' : s.status === 'gone' ? ' (left)' : ''), tb.x + 58, yy, 15, g.you ? '#b53a2a' : '#2a2014', 'left', A.SERIF, g.you ? 'bold' : '');
+    A.text(ctx, String(s.purse), tb.x + tb.w - 10, yy, 15, s.purse < 0 ? '#b53a2a' : '#2a2014', 'right', A.SLAB, 'bold');
+  });
+  // the valley's history: price, cards, arrivals and departures
+  const ch = PORTRAIT ? { x: px + 24, y: py + 318, w: pw - 48, h: 230 } : { x: px + 40, y: py + 70, w: 710, h: 300 };
+  A.text(ctx, 'The price, season by season', ch.x, ch.y, PORTRAIT ? 15 : 17, '#2a2014', 'left', A.SLAB, 'bold');
+  const gx = ch.x + 26, gy = ch.y + 40, gw = ch.w - 36, gh = ch.h - 90, maxP = tune.priceMax;
+  ctx.strokeStyle = 'rgba(60,50,30,0.25)'; ctx.lineWidth = 1;
+  for (let p = 0; p <= maxP; p += 3) { const yy = gy + gh - p / maxP * gh; ctx.beginPath(); ctx.moveTo(gx, yy); ctx.lineTo(gx + gw, yy); ctx.stroke(); A.text(ctx, String(p), gx - 8, yy, 11, '#6a5a40', 'right', A.SANS); }
+  const step = gw / Math.max(1, Hs.length - 1), pts = Hs.map((h, i) => [gx + i * step, gy + gh - h.price / maxP * gh]);
+  // where hillside breaks even, season by season: the lowest price at which plain hillside, worked by the
+  // picker rule, covers that season's wage and that season's asking lease (both move, so the line steps)
+  const hillBE = h => { for (let p = 1; p <= maxP; p++) if (YIELDS.H.reduce((a, y) => a + Math.max(0, y * p - h.wage), 0) - h.ask.H >= 0) return p; return null; };
+  ctx.strokeStyle = 'rgba(184,146,76,0.95)'; ctx.lineWidth = 1.5; ctx.setLineDash([5, 4]); ctx.beginPath();
+  Hs.forEach((h, i) => {
+    const be = hillBE(h); if (be == null) return;
+    const y = gy + gh - (be - 0.5) / maxP * gh, x0 = Math.max(gx, gx + (i - 0.5) * step), x1 = Math.min(gx + gw, gx + (i + 0.5) * step);
+    const prev = i ? hillBE(Hs[i - 1]) : null;
+    if (prev == null) ctx.moveTo(x0, y); else ctx.lineTo(x0, y);
+    ctx.lineTo(x1, y);
+  });
+  ctx.stroke(); ctx.setLineDash([]);
+  ctx.strokeStyle = '#b53a2a'; ctx.lineWidth = 2.5; ctx.beginPath(); pts.forEach(([x, y], i) => i ? ctx.lineTo(x, y) : ctx.moveTo(x, y)); ctx.stroke();
+  Hs.forEach((h, i) => {
+    const [x, y] = pts[i];
+    ctx.fillStyle = '#b53a2a'; ctx.beginPath(); ctx.arc(x, y, 3.5, 0, Math.PI * 2); ctx.fill();
+    if (h.card && h.card !== 'fair') A.cardIcon(ctx, x, gy - 14, PORTRAIT ? 7 : 9, h.card);
+    if (i % (PORTRAIT ? 4 : 2) === 0 || i === Hs.length - 1) A.text(ctx, String(h.season), x, gy + gh + 12, 11, '#6a5a40', 'center', A.SANS);
+    h.arrivals.forEach((id, j) => { ctx.fillStyle = COLOURS[G(id).colour][1]; ctx.beginPath(); ctx.moveTo(x, gy + gh + 22 + j * 9); ctx.lineTo(x - 5, gy + gh + 29 + j * 9); ctx.lineTo(x + 5, gy + gh + 29 + j * 9); ctx.closePath(); ctx.fill(); });
+    h.departures.forEach((id, j) => { ctx.fillStyle = COLOURS[G(id).colour][1]; ctx.beginPath(); ctx.moveTo(x - 5, gy + gh + 22 + (h.arrivals.length + j) * 9); ctx.lineTo(x + 5, gy + gh + 22 + (h.arrivals.length + j) * 9); ctx.lineTo(x, gy + gh + 29 + (h.arrivals.length + j) * 9); ctx.closePath(); ctx.fill(); });
+  });
+  { // the legend: arrivals, departures, and the dashed hillside line, on the title's row so nothing crosses it
+    const hl = PORTRAIT ? 'hill breaks even' : 'hillside breaks even', fz = PORTRAIT ? 11 : 12;
+    ctx.font = A.font(fz, A.SERIF, '', 'italic'); const hw = ctx.measureText(hl).width;
+    A.text(ctx, hl, gx + gw, ch.y, fz, '#8a6a2a', 'right', A.SERIF, '', 'italic');
+    const sx = gx + gw - hw - 24; ctx.strokeStyle = 'rgba(184,146,76,0.95)'; ctx.lineWidth = 1.5; ctx.setLineDash([4, 3]); ctx.beginPath(); ctx.moveTo(sx, ch.y); ctx.lineTo(sx + 18, ch.y); ctx.stroke(); ctx.setLineDash([]);
+    A.text(ctx, '▲ arrived  ▼ left', sx - 8, ch.y, fz, '#6a5a40', 'right', A.SERIF, '', 'italic');
+  }
+  // what each kind of land kept, a season, across every grower
+  const lb = PORTRAIT ? { x: px + 24, y: py + 574, w: pw - 48 } : { x: px + 40, y: py + 410, w: 710 };
+  A.text(ctx, 'What a terrace kept in a season, on average', lb.x, lb.y, PORTRAIT ? 15 : 17, '#2a2014', 'left', A.SLAB, 'bold');
+  const lands = ['R', 'V', 'H'].map(l => { const [s, n] = V.S.landKept[l]; return [l, n ? Math.round(s / n) : 0]; });
+  const lmax = Math.max(1, ...lands.map(([, v]) => Math.abs(v)));
+  lands.forEach(([l, v], i) => {
+    const yy = lb.y + 30 + i * 30, bw = Math.max(3, (lb.w - 230) * Math.abs(v) / lmax);
+    A.text(ctx, LAND_NAMES[l], lb.x, yy, 15, '#3a2a14', 'left', A.SERIF);
+    ctx.fillStyle = v >= 0 ? ({ R: '#3e9e62', V: '#8fbf5a', H: '#d9a12a' })[l] : '#b53a2a'; A.rr(ctx, lb.x + 120, yy - 8, bw, 16, 3); ctx.fill();
+    A.text(ctx, sgn(v), lb.x + 128 + bw, yy, 15, '#2a2014', 'left', A.SLAB, 'bold');
+  });
+  // the benchmarks
+  const sc = V.score(), bb = PORTRAIT ? { x: px + 24, y: py + 700 } : { x: px + 790, y: py + 342 };
+  A.text(ctx, 'On your land, every slot filled:', bb.x, bb.y, 14, '#4a4030', 'left', A.SERIF, '', 'italic');
+  A.text(ctx, String(sc.filled), bb.x + (PORTRAIT ? 400 : 410), bb.y, 15, '#2a2014', 'right', A.SLAB, 'bold');
+  A.text(ctx, 'Never expanding, by the picker rule:', bb.x, bb.y + 24, 14, '#4a4030', 'left', A.SERIF, '', 'italic');
+  A.text(ctx, String(sc.rule), bb.x + (PORTRAIT ? 400 : 410), bb.y + 24, 15, '#2a2014', 'right', A.SLAB, 'bold');
+  // the code to pass on
+  const cb = PORTRAIT ? { x: px + 24, y: py + 766, w: pw - 48, h: 104 } : { x: px + 790, y: py + 410, w: 420, h: 120 };
+  ctx.fillStyle = 'rgba(255,240,180,0.6)'; A.rr(ctx, cb.x, cb.y, cb.w, cb.h, 8); ctx.fill(); ctx.strokeStyle = '#d9a12a'; ctx.lineWidth = 1.5; ctx.stroke();
+  A.text(ctx, 'Valley code', cb.x + 16, cb.y + 24, 14, '#8f600c', 'left', A.SANS, 'bold');
+  A.text(ctx, code, cb.x + 16, cb.y + 60, PORTRAIT ? 34 : 40, '#3a2410', 'left', A.SLAB, 'bold');
+  A.fitText(ctx, `A friend with this code plays the same valley. Beat ${me.purse}.`, cb.x + 16, cb.y + cb.h - 18, 14, '#4a4030', cb.w - 30, 'left', A.SERIF, '', 'italic');
+  const by = py + ph - (PORTRAIT ? 120 : 70);
+  if (PORTRAIT) {
+    A.button(ctx, px + 24, by, pw - 48, 46, 'Play this valley again', 'red', 19); zone(px + 24, by, pw - 48, 46, 'again');
+    A.button(ctx, px + 24, by + 56, pw - 48, 44, 'Choose another valley', 'cream', 17); zone(px + 24, by + 56, pw - 48, 44, 'title');
+  } else {
+    A.button(ctx, px + pw - 260, by, 230, 46, 'Play this valley again', 'red', 18); zone(px + pw - 260, by, 230, 46, 'again');
+    A.button(ctx, px + pw - 500, by, 220, 46, 'Another valley', 'cream', 18); zone(px + pw - 500, by, 220, 46, 'title');
+  }
+}
+const ordinal = n => n + (n % 10 === 1 && n % 100 !== 11 ? 'st' : n % 10 === 2 && n % 100 !== 12 ? 'nd' : n % 10 === 3 && n % 100 !== 13 ? 'rd' : 'th');
+
+// ---- The figures: every piece, named --------------------------------------------------------------
+function drawFigures() {
+  if (!V) reset();
+  A.table(ctx, W, H, Math.min(2, VIEW.r));
+  const items = [
+    ['Picker', g => A.picker(g, 0, 20, 1.6, COLOURS.red)],
+    ['Hut', g => A.hut(g, 6, 20, 1.8, COLOURS.blue, 'I')],
+    ['Caravan', g => A.caravan(g, 0, 20, 1.6, COLOURS.plum, 0.3)],
+    ['Flag', g => A.flag(g, 0, 24, 1.6, COLOURS.jade, 'J', 0)],
+    ['Bell', g => A.bell(g, 0, 0, 36)],
+    ['Coins', g => A.coinStack(g, 0, 16, 6, 16)],
+    ['Lease token', g => A.leaseToken(g, 0, 0, 22, 24, 3, 4)],
+    ['Yield chip', g => A.chip(g, 0, 0, 20, 9)],
+    ['Card back', g => A.cardBack(g, -24, -34, 48, 68)],
+    ['Almanac', g => A.book(g, 0, 0, 28)],
+    ['Irrigation', g => A.impIcon(g, 0, 0, 30, 'irr')],
+    ['Shed', g => A.impIcon(g, 0, 0, 30, 'shed')],
+    ['Mule track', g => A.impIcon(g, 0, 0, 30, 'track')],
+    ...GROWERS.slice(0, 7).map(gr => [gr.name, g => A.portrait(g, 0, 0, 30, COLOURS[gr.colour], gr.face, 0.4)]),
+  ];
+  const cols = PORTRAIT ? 4 : 10, cw = W / cols, rh = PORTRAIT ? 170 : 200;
+  items.forEach(([name, fn], i) => {
+    const x = cw * (i % cols) + cw / 2, y = 100 + Math.floor(i / cols) * rh;
+    ctx.save(); ctx.translate(x, y); ctx.scale(1.2, 1.2); fn(ctx); ctx.restore();
+    A.text(ctx, name, x, y + 72, 14, '#fbeedd', 'center', A.SERIF, 'bold');
+  });
+}
+
+// ---- Scenes and loop ---------------------------------------------------------------------------
+const scenes = {
+  figures: { update(dt) { if (state) state.t += dt; }, draw: drawFigures },
+  title: {
+    update(dt) { if (state) state.t += dt; if (pressed('Enter') && !state.overlay) { reset(VALLEYS[0].code); scene = 'play'; } if (pressed('Escape')) state.overlay = null; handleTaps(); },
+    draw: drawTitle,
+  },
+  play: { update(dt) { updatePlay(dt); handleTaps(); }, draw: drawPlay },
+  results: {
+    update(dt) { state.endT += dt; state.t += dt; bedStep(dt); for (const f of state.floats) f.t += dt; if (pressed('Enter') && state.endT > 1) { reset(code); scene = 'play'; } handleTaps(); },
+    draw: drawResults,
+  },
+};
+function handleTaps() { while (taps.length) { const [x, y] = taps.shift(); handleTap(x, y); } }
+function step() {
+  if (pressed('KeyM')) { setMuted(!muted); hit.delete('KeyM'); }
+  scenes[scene].update(STEP); hit.clear();
+}
+let last, acc = 0;
+function tick() {
+  const now = clock.now();
+  acc += Math.min(now - last, 0.25); last = now;
+  while (acc >= STEP) { step(); acc -= STEP; }
+  drawFrame();
+}
+function drawFrame() { zones.length = 0; ctx.save(); scenes[scene].draw(); ctx.restore(); }
+function frame() { tick(); requestAnimationFrame(frame); }
+function timer() { if (document.visibilityState === 'visible' && clock.now() - last > 0.1) tick(); }
+
+// ---- What a check can read and drive ---------------------------------------------------------
+window.game = {
+  get scene() { return scene; },
+  get state() {
+    if (!V) return { scene };
+    const me = V.standings().find(x => x.id === 'you');
+    return {
+      scene, code, season: V.S.season, phase: state.phase, price: V.S.price, wage: V.S.wage, purse: you().purse, selected: state.selected,
+      mine: workTiles().map(t => ({ id: t.id, land: t.land, pickers: t.pickers, leaseLeft: t.leaseLeft, lease: t.lease, rule: V.rule(t, V.S.price, V.S.mods), imp: { ...t.imp } })),
+      pending: V.S.pending.slice(), claim: V.S.myClaim ? { ...V.S.myClaim } : null, card: V.S.card ? V.S.card.kind : null,
+      effects: (V.S.effectsNow || []).map(e => e.kind), cur: state.cur ? state.cur.type : null, queue: state.queue.length, busy: state.busy,
+      contests: (V.S.contests || []).map(c => ({ tile: c.tile, won: c.won })), asPlaced: asPlacedKept(), ifWon: contested(),
+      fast: state.fast, overlay: state.overlay, ideas: Object.keys(state.ideas), ideaSeasons: { ...state.ideas }, deckShown: shownDeck().deck.length, shownSeason: state.shown.season, deckSize: DECK.reduce((a, d) => a + d.n, 0), rentSeen: state.rentSeen || null, rank: me ? me.rank : null, over: V.S.over,
+      flags: V.tiles.filter(t => t.flag).map(t => ({ id: t.id, who: t.flag.who })),
+      history: V.S.history.map(h => ({ s: h.season, p: h.price, a: h.arrivals.length, d: h.departures.length, card: h.card })),
+      growers: V.order.map(id => ({ id, status: G(id).status, tiles: V.held(id).length, purse: G(id).purse })), goal: scene === 'results',
+    };
+  },
+  press(code) { hit.add(code); },
+  hold(code, on) { if (on) { down.add(code); if (code === 'Enter' && state) state.fastBlock = false; } else down.delete(code); },
+  get events() { return events; },
+  step(n = 1, draw = true) { for (let i = 0; i < n; i++) step(); if (draw) drawFrame(); },
+  tileScreen(id) { const t = V.tileById(id); return worldToScreen(...tileXY(t)); },
+  centre(id) { camTo(V.tileById(id), true); drawFrame(); },
+  free() { return V.free().map(t => ({ id: t.id, land: t.land, keep: V.wouldKeep(t, V.S.price, V.S.mods), ask: V.askFor(t), flag: t.flag ? t.flag.who : null })); },
+  /** A tile at the price a reader of the valley expects (halfway between this price and the remembered average): takings less wages, and the asking lease. */
+  view(id) { const t = V.tileById(id), f = (V.S.price + V.avgPrice()) / 2; return { op: V.operating(t, f, V.rule(t, f), null), ask: V.askFor(t) }; },
+  /** What an improvement adds over the lease left, at that expected price. */
+  buildGain(id, key) { const t = V.tileById(id), f = (V.S.price + V.avgPrice()) / 2, base = V.operating(t, f, V.rule(t, f), null); t.imp[key] = true; const w = V.operating(t, f, V.rule(t, f), null); delete t.imp[key]; return (w - base) * t.leaseLeft; },
+  get size() { return [W, H]; },
+};
+window.addEventListener('error', e => events.push({ t: 'error', msg: String(e.message) }));
+
+fit();
+addEventListener('resize', fit);
+reset();
+scene = params.get('scene') || 'title';
+last = clock.now();
+if (params.get('manual') === '1') drawFrame();
+else { requestAnimationFrame(frame); setInterval(timer, 50); }
+</script>
+<script src="selfcheck.js"></script>
+<script src="https://rizecomputerscience.github.io/rize-usage/rize-usage.js" defer></script>
+</body>
+</html>
